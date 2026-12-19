@@ -61,20 +61,30 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export PATH="${SCRIPT_DIR}:${PATH}"
 . "${SCRIPT_DIR}/sod_common.sh"
 
-SODPROJECT="$(sod_require_project_root "$PWD")" || exit 1
-cd "$SODPROJECT" || exit 1
+sod_show_help "$@" <<'HELP' && exit 0
+Usage: sod_cpme.sh [-model FILE]
+
+Run from SODPROJECT with INSOD, SGO, the target ENSEMBLE and reference energy
+tables. Reads cpme.model by default when present. Writes predicted ENERGIES
+under nXX/CPME0, nXX/CPME1 or nXX/CPMEh and may suggest a cpme.model.tmp.
+HELP
+
 
 sod_parse_model_args "$@" || exit 1
+
+SODPROJECT="$(sod_require_project_root "$PWD")" || exit 1
+cd "$SODPROJECT" || exit 1
 
 clear
 
 # Check that required input files are present before launching
-for reqfile in INSOD SGO EQMATRIX; do
+for reqfile in INSOD SGO; do
   if [ ! -f "$reqfile" ]; then
     echo "Error: required file '$reqfile' not found in SODPROJECT/."
     exit 1
   fi
 done
+sod_ensure_symmetry "$SODPROJECT" || exit 1
 
 n0dir=$(sod_level_dir_by_number "$SODPROJECT" 0)
 n1dir=$(sod_level_dir_by_number "$SODPROJECT" 1)

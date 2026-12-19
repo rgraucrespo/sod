@@ -17,7 +17,16 @@ folder to process only that one:
 
    sod_stat.sh
 
-It reads up to four input files.
+At 0 K, all configurations at the exact minimum energy share the probability
+in proportion to their degeneracies. If their degeneracies sum to G, the
+residual entropy is :math:`k_\mathrm{B} \ln G`, including when one representative accounts for
+several ground states. The same probabilities weight observables and spectra.
+
+Use one finite, non-negative temperature per line. An empty or malformed
+temperature list stops the calculation. Each energy must be finite and its
+configuration index unique and in range. A trailing ``#`` comment is allowed.
+The canonical calculation sizes its arrays from the temperature list and
+the declared number of DATA columns.
 
 ENSEMBLE
 ~~~~~~~~
@@ -44,7 +53,7 @@ configuration each energy belongs to, so rows need not be in order.
    subset.
 
 ``ENERGIES`` is normally produced by one of the extraction scripts described in
-:doc:`calculators`, or directly by ``sod_mace.sh`` (:doc:`mace`).  All the
+:doc:`calculators`, or directly by ``sod_mace_run.sh`` (:doc:`mace`).  All the
 extractors derive ``m`` from the ``cYY`` directory name and warn if energies
 are missing for some configurations.
 
@@ -69,6 +78,12 @@ A single column of temperatures (K) for the Boltzmann statistics::
 If the file does not exist, ``statsod`` uses T = 0, 300 and 1000 K.
 ``gcstatsod`` has its own fallback of 300 and 1000 K.
 
+The file is read from the directory the program runs in.  ``statsod`` runs
+inside each ``nXX/``, so a project processed from its root needs a
+``TEMPERATURES`` in every level rather than one at the top; ``gcstatsod`` reads
+the copy in the grand-canonical directory it is run from.  ``examples/example04``
+is laid out that way.
+
 .. note::
 
    If ``ENSEMBLE`` carries a Metropolis sampling-temperature header from
@@ -81,6 +96,8 @@ If the file does not exist, ``statsod`` uses T = 0, 300 and 1000 K.
    samples, probabilities and averages are reported at the sampling
    temperature; free energy and entropy are not evaluated from the biased
    sample.
+
+.. _data-file:
 
 DATA
 ~~~~
@@ -95,8 +112,30 @@ columns *ncol*, followed by one row per configuration::
    38.8   4.41
 
 The data can be cell lengths, volumes (see the SOD papers for strategies to
-obtain average cell parameters), or any other calculated observable.  Scripts
-such as ``sod_vasp_cell.sh`` help produce it — read them before use.
+obtain average cell parameters), or any other calculated observable.
+
+For cell parameters the whole chain is scripted.  ``sod_gulp_cell.sh``,
+``sod_vasp_cell.sh`` and ``sod_mace_run.sh -relaxcell -lattice <system>`` write
+``nXX/CELL``, and ``sod_cell2data.sh`` converts each level's ``CELL`` into its
+``DATA`` — the same table with its column count on the first line::
+
+   sod_mace_run.sh -relax -relaxcell -lattice cub   # or a calculator + sod_*_cell.sh
+   sod_cell2data.sh -lattice cub                    # CELL -> DATA, every level
+   sod_stat.sh                                      # -> nXX/ave_data.dat
+
+``-lattice`` is optional and only checks the column count against the lattice
+system, since ``CELL`` does not record which one wrote it.  A level with no
+``CELL`` is skipped, and every level is validated before any is written, so a
+problem on ``n12`` cannot leave ``n00``–``n11`` converted and the rest not.
+Two things are refused: a ``CELL`` that does not cover every configuration of
+its ``ENSEMBLE`` (see the warning below), and a ``DATA`` that differs from what
+the conversion would write, since ``DATA`` may hold an observable that has
+nothing to do with the cell.  A ``DATA`` that is *identical* to it is the
+already-done case and is left alone, so re-running the chain is harmless.
+``-force`` overrides the second refusal and never the first.
+
+``examples/example04`` runs this chain end to end, and its notebook plots
+:math:`\langle a \rangle` against composition.
 
 .. warning::
 
@@ -142,11 +181,24 @@ example ``x250`` for composition *x* = 0.250 — and run:
 
    sod_gcstat.sh
 
-The analysis needs ``ENSEMBLE_00``, ``ENSEMBLE_01``, … and ``ENERGIES_00``,
-``ENERGIES_01``, … (one pair per substitution level), optionally ``DATA_00``,
-… and optionally ``TEMPERATURES``.  If the ``nXX`` naming convention was
-followed and ``x???`` sits alongside those folders, the script copies all of
-these automatically — you only need to supply ``INGC``.
+Put ``INGC`` in the analysis directory and, optionally, a ``TEMPERATURES`` file.
+The level directories supply ``ENSEMBLE`` and ``ENERGIES``, plus ``DATA`` or
+``SPECTRA`` when available. A local ``XSPEC`` supplies the spectra grid when
+present. Otherwise, SOD uses the first level that provides one.
+
+Each run checks for known stale energy tables and reads fresh copies of the
+project inputs in a temporary directory. After a successful calculation, SOD
+updates ``probabilities.dat``,
+``thermodynamics.dat`` and any observable or spectra averages produced for that run.
+A failed calculation leaves previous results and other files in the analysis
+directory intact. If an earlier average is still present and the current run
+does not calculate it, SOD identifies it as a result from an earlier run.
+
+Grand-canonical ``TEMPERATURES`` entries must be finite and strictly positive.
+If the file is absent, SOD uses 300 K and 1000 K. To average observables, supply
+``DATA`` in every included composition level. Each file must declare the same
+column count and contain one row of that width per configuration in ensemble
+order.
 
 The INGC file
 ~~~~~~~~~~~~~
@@ -171,7 +223,10 @@ The INGC file
 
 Alternatively, specify the composition (the fraction *x* = nsubs/npos of
 substituted sites) and let SOD find the chemical potential that reproduces it
-at each temperature, by bisection on the resulting polynomial equation:
+at each temperature by bisection. The requested composition must lie strictly
+between the lowest and highest compositions included in ``INGC``. If the
+calculated probabilities do not reproduce that composition, the run fails and
+preserves previous results.
 
 .. code-block:: text
 
@@ -246,6 +301,11 @@ files with fixed names:
 
 ``PEAKS``
    One line per configuration, each holding that configuration's list of peaks.
+   Rows are positional: row *m* is broadened and then weighted by configuration
+   *m*'s degeneracy, so the file must cover the level completely and in ``cYY``
+   order.  If the peaks are a per-atom property held in ``nXX/cYY/ATOMDATA`` or
+   predicted into ``ATOMDATA_PRED``, ``sod_atomdata2peaks.sh`` writes this file
+   for you and enforces that coverage — see :doc:`trainlocal`.
 
 ``INP2S``
    The parameters of the broadening.  From ``example05/n04``, which together

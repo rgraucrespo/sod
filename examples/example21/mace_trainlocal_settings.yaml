@@ -1,0 +1,34 @@
+# mace_trainlocal_settings.yaml — options for sod_mace_trainlocal.sh
+#
+# Every key is optional and mirrors a command-line option; anything given on
+# the command line overrides this file. Unlike mace_run_settings.yaml, a copy in
+# nXX/ is NOT consulted: a run that pools labels across levels must resolve one
+# property, one unit convention and one foundation model.
+
+property:
+  name: NMR_chemical_shift_119Sn
+  units: ppm
+  reference: "DFT 119Sn isotropic chemical shift, as published in the source
+    dataset (see README). Not a shielding: do not pool with shielding data."
+
+data:
+  structure: configuration.cif   # the geometry SOD generates
+  labels: ATOMDATA
+  elements: [Sn]           # omit to infer from the labels; La, Zr and O carry none
+
+foundation:
+  model: medium-0b2
+  device: auto             # resolved once and recorded in the bundle
+
+readout:
+  type: ridge              # ridge | nn
+
+validation:
+  group_by: configuration  # never by atom; 'composition' holds out whole nXX levels
+  outer_folds: 5
+  inner_folds: 3
+  seed: 42
+
+output:
+  atom_predictions: ATOMDATA_PRED
+  overwrite: false

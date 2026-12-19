@@ -22,6 +22,7 @@ module config_sampling
   private
 
   public :: derive_target_geometry, derive_target_geometry_all, wrap_fractional
+  public :: expand_to_supercell_natsp
   public :: load_eqmatrix, load_eqmatrix_all, canonicalize_config, canonicalize_colored
   public :: mc_random_subset, mc_random_colored, mc_insertion_sort
   public :: seed_rng_clock, seed_rng_fixed
@@ -99,13 +100,16 @@ contains
     end do
   end subroutine derive_target_geometry_all
 
-  subroutine expand_to_supercell_natsp(d, sgo_filename, natsp)
+  subroutine expand_to_supercell_natsp(d, sgo_filename, natsp, basis, species, rotations, shifts)
     !  Expand the INSOD asymmetric unit (d%coords0, d%natsp0) through the SGO
     !  operators to the conventional cell, deduplicate, multiply by the
     !  d%na*d%nb*d%nc supercell, and return per-species site counts natsp(nsp).
     type(insod_t),        intent(in)  :: d
     character(len=*),     intent(in)  :: sgo_filename
     integer, allocatable, intent(out) :: natsp(:)
+
+    real(real64), allocatable, optional, intent(out) :: basis(:,:), rotations(:,:,:), shifts(:,:)
+    integer, allocatable, optional, intent(out) :: species(:)
 
     integer :: unit_sgo, ios, nsp, nat0, at0, op1, nop1
     integer :: na, nb, nc, sp, cumnatsp, at1r, at1, at1i, nat1r, nat1
@@ -208,6 +212,11 @@ contains
     end do
     nat_super = na * nb * nc
     natsp = nat_super * natsp1
+
+    if (present(basis)) basis = transpose(coords1(:nat1,:))
+    if (present(species)) species = spat1(:nat1)
+    if (present(rotations)) rotations = mgroup1
+    if (present(shifts)) shifts = vgroup1
 
     deallocate(natsp0, natsp1, spat0, spat1, spat1r)
     deallocate(coords0, coords1, coords1r, mgroup1, vgroup1)

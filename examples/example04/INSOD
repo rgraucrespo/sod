@@ -27,7 +27,7 @@ La Fe O
 # nsubs: Substitution counts. One line per target site.
 #        One integer per new species (multiple for multi-nary, space-separated).
 #        Single site only: use X:Y to enumerate all levels from X to Y recursively.
-0:4
+0:8
 
 # newsymbol: One line per target site. Each line lists k new-species symbols
 #            followed by the remaining-species symbol (k+1 symbols total).
@@ -35,4 +35,4 @@ La Fe O
 Al Fe
 
 # FILER: -1 none | 0 CIF | 1 GULP | 2 LAMMPS | 11 VASP | 12 CASTEP | 13 QE
-1
+0

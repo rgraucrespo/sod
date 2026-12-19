@@ -1,0 +1,115 @@
+example04 — enthalpy of mixing, from enumeration to a plot
+==========================================================
+
+Al/Fe substitution in a 2x2x2 supercell of LaFeO3 perovskite, treated in the
+cubic approximation (Pm-3m). The B site holds 8 cations, and INSOD enumerates
+every composition from pure LaFeO3 to pure LaAlO3:
+
+  n00  x = 0.000    1 configuration    of      1 arrangement
+  n01  x = 0.125    1                  of      8
+  n02  x = 0.250    3                  of     28
+  n03  x = 0.375    3                  of     56
+  n04  x = 0.500    6                  of     70
+  n05  x = 0.625    3                  of     56
+  n06  x = 0.750    3                  of     28
+  n07  x = 0.875    1                  of      8
+  n08  x = 1.000    1                  of      1
+
+22 inequivalent configurations stand for all 2^8 = 256 arrangements. That
+reduction is the point of SOD, and the degeneracies are what make an average
+over the 22 a genuine average over the 256.
+
+The notebook
+------------
+
+  mixing_enthalpy.ipynb
+
+One workflow end to end: enumerate, compute every configuration's energy with a
+MACE machine-learning potential, average over the canonical ensemble at a series
+of temperatures, and plot the enthalpy of mixing against composition. It is the
+worked example of driving SOD from Python — `pysod.run` for the compiled
+programs, `pysod.mace.run` for the energies, `pysod.thermo` for reading the
+results back.
+
+The notebook is committed without outputs, and is not executed in CI. Run it
+from this directory, with `pysod` importable -- either installed,
+
+  cd /path/to/sod && $SOD_PYTHON -m pip install -e .     # or: make install-python
+
+or with the repository on PYTHONPATH:
+
+  cd /path/to/sod && PYTHONPATH=$PWD jupyter lab
+
+Then open examples/example04/mixing_enthalpy.ipynb and choose a kernel whose
+interpreter has the MACE stack, if you want to recompute the energies; any
+Python 3 with matplotlib will run everything else.
+
+Energies
+--------
+
+  sod_mace_run.sh -relax -relaxcell
+
+Atoms and cell are both relaxed, which matters here rather than being a
+refinement: LaFeO3 and LaAlO3 have pseudo-cubic lattice parameters about 3%
+apart, so holding every composition at the parent's 3.7 A cell would measure the
+cost of that constraint instead of the enthalpy of mixing. The relaxed
+endmembers come out at 3.95 A (LaFeO3) and 3.81 A (LaAlO3) pseudo-cubic, against
+experimental values near 3.93 and 3.79.
+
+The resulting ENERGIES are committed, so the notebook recomputes nothing: the
+energy step finds its work already done. Reading it back still goes through the
+MACE stack today (sod_mace_run.sh loads the model before it looks), so that one
+cell needs the stack installed even when there is nothing to compute; TODO.md
+carries the fix. To recompute the energies, pass -force.
+
+These are foundation-model energies for a cubic approximation to a perovskite
+that is really orthorhombic, with no treatment of Fe(3+) magnetism. They
+illustrate the workflow; they are not a phase diagram.
+
+Cell parameters
+---------------
+
+  sod_mace_run.sh -relax -relaxcell -lattice cub   # -> nXX/CELL
+  sod_cell2data.sh -lattice cub                    # -> nXX/DATA
+  sod_stat.sh                                      # -> nXX/ave_data.dat
+
+CELL holds each configuration's relaxed cubic parameter and volume, one row per
+configuration in cYY order; DATA is the same table with its column count on the
+first line, which is what statsod averages. The supercell is 2x2x2, so the
+pseudo-cubic parameter of the perovskite is half the value in these files.
+
+All three are committed, so the notebook's plot of <a> against composition runs
+without the MACE stack. Adding -lattice to a run whose configurations are all
+finished costs nothing: the cells are read back from the relaxed structures.
+
+Statistics
+----------
+
+  sod_stat.sh          in each nXX/: probabilities.dat and thermodynamics.dat
+  sod_gcstat.sh        in x250/: the same ensemble grand-canonically, at x = 0.25
+
+Each level carries its own TEMPERATURES, because statsod reads that file from
+the directory it runs in.
+
+x250/ is the grand-canonical counterpart: rather than fixing the composition, it
+fixes the chemical potential and lets the composition follow, over the whole
+n00-n08 range. Its TEMPERATURES deliberately omits T = 0, where gcstatsod
+currently reports NaN.
+
+What is not committed
+---------------------
+
+The cYY/ directories, the relaxed structures and MACE_RELAXATION.dat. The
+enumeration is regenerated in seconds by the notebook's first step and is
+deterministic, so what you get is what produced the committed ENERGIES; the
+relaxed structures need the MACE stack, and everything committed here was
+derived from them, which is why they are worth committing and the structures
+are not.
+
+History
+-------
+
+Before version 0.93 this example used GULP (FILER=1) with the Bush et al.
+Buckingham potentials and enumerated only n00-n04. It now uses MACE over all
+nine levels, which is what makes a mixing-enthalpy curve possible. The GULP
+template is in the git history if you want it.

@@ -1,20 +1,104 @@
 # pysod
 
-Python tools for SOD. Everything here is optional: the Fortran programs and the
-`bin/sod_*.sh` wrappers build and run without any of it, and `bin/sod_run_tests.sh`
-skips the Python tests when the dependencies are absent.
+Python tools for SOD — one of the two layers the package is built from, beside
+the compiled programs in `src/`. Everything here is optional: the compiled
+programs and their `bin/sod_*.sh` wrappers build and run without any of it, and
+`bin/sod_run_tests.sh` skips the Python tests when the dependencies are absent.
 
 | File | Role |
 |---|---|
-| `../bin/sod_mace.sh` | **User entry point** — wrapper that locates SODPROJECT and the interpreter |
-| `sod_mace.py` | CLI: MACE energies and fixed-cell relaxation over SOD configurations |
-| `sodpaths.py` | SODPROJECT / level / configuration discovery (Python port of `bin/sod_common.sh`) |
-| `mace_backend.py` | Model loading, ALCHEMI batching, evaluation and FIRE2 relaxation |
+| `../bin/sod_cif2sod.sh` | **User entry point** — a disordered CIF into `INSOD` and `SGO` |
+| `../bin/sod_vasp_nmr.sh` | **User entry point** — VASP NMR shieldings into per-atom `ATOMDATA` |
+| `../bin/sod_sod2cif.sh` | **User entry point** — the ensemble's average structure as a CIF |
+| `../bin/sod_mace_run.sh` | **User entry point** — MACE energies and relaxation |
+| `../bin/sod_mace_confselect.sh` | **User entry point** — choose which configurations to calculate |
+| `../bin/sod_mace_finetune.sh` | **User entry point** — fine-tune MACE on the DFT you calculated |
+| `../bin/sod_mace_trainlocal.sh` | **User entry point** — learn a per-atom property from the ones you did |
+| `paths.py` | SODPROJECT / level / configuration discovery (Python port of `bin/sod_common.sh`) |
+| `structures.py` | Structures, `ATOMDATA`, the atom-order contract, content digests |
+| `cell.py` | Lattice-parameter geometry and the `nXX/CELL` writer |
+| `settings.py` | The shared settings-file loader |
+| `atomdata2peaks.py` | Per-atom `ATOMDATA`/`ATOMDATA_PRED` values into a level's positional `PEAKS` (stdlib only; importable `convert`) |
+| `cif.py` | Reading a CIF with its occupancies and symmetry intact (stdlib only) |
+| `symmetry.py` | Symmetry operators, site orbits, the `SGO` file and the `sgo/` library (stdlib only) |
+| `insod.py` | Reading and writing `INSOD` (stdlib only) |
+| `ingc.py` | Reading `INGC`: the grand-canonical range and its x or mu (stdlib only) |
+| `ensemble.py` | Reading `ENSEMBLE` v3: configurations, degeneracies, targets (stdlib only) |
+| `eqmatrix.py` | `EQMATRIX` site permutations and symmetry orbits (stdlib only) |
+| `probabilities.py` | Reading `probabilities.dat`, the weights statsod computed (stdlib only) |
+| `thermo.py` | Reading `thermodynamics.dat`: `<E>`, `F` and `S` per temperature, including the infinite-T row (stdlib only) |
+| `plot.py` | Figures: the average structure with mixed sites as pie slices — layers on a page (matplotlib), or rotatable in a notebook (plotly) |
+| `cifwrite.py` | Writing a CIF with fractional occupancies (stdlib only) |
+| `sod2cif.py` | The finite-temperature average structure of an ensemble (stdlib only) |
+| `cif2sod.py` | A disordered CIF and a supercell into a SOD project (stdlib only) |
+| `run.py` | Running the compiled side — `sod_comb.sh`, `sod_gener.sh`, `sod_stat.sh` — from Python, with failures raised and finished steps skipped (stdlib only) |
+| `mace/run.py` | MACE energies and relaxation over SOD configurations (importable `evaluate`; resumes configuration by configuration) |
+| `mace/confselect.py` | Choosing which configurations are worth calculating (importable `select`) |
+| `mace/trainlocal.py` | Learning a per-atom property from sparse DFT labels (importable `train`/`predict`) |
+| `mace/backend.py` | Model loading, ALCHEMI batching, evaluation and FIRE2 relaxation |
+| `mace/descriptors.py` | Frozen MACE descriptor adapter (no ALCHEMI) |
+| `mace/selection.py` | Selection strategies, importable and property-agnostic |
+| `mace/readout.py` | Per-element scalers, ridge readouts, grouped assessment, bundles |
+| `mace/finetune/` | Fine-tuning MACE on a study's own DFT relaxations |
+| `calculators/vasp.py` | VASP output readers; NMR chemical shieldings (stdlib only) |
+| `cli/cif2sod.py` | Command line for `cif2sod.py` |
+| `cli/vasp_nmr.py` | Command line for `calculators/vasp.py` |
+| `cli/mace_finetune.py` | Command line for `mace/finetune/` |
+| `cli/mace_trainlocal.py` | Command line for `mace/trainlocal.py` |
+| `cli/mace_confselect.py` | Command line for `mace/confselect.py` |
+| `cli/atomdata2peaks.py` | Command line for `atomdata2peaks.py` |
+| `cli/mace_run.py` | Command line for `mace/run.py` |
+
+`pysod` is a package, so anything here can be imported directly rather than
+only run through a wrapper:
+
+```python
+from pysod.mace import selection, readout
+from pysod import structures
+```
+
+The wrappers put the directory *containing* `pysod` on `PYTHONPATH` and run
+`python -m pysod.cli.<tool>`, so nothing has to manipulate `sys.path`. Every
+tool is in that shape now: the workflow takes arguments and returns an object,
+and the command line is a skin over it. A notebook or driver script calls the
+workflow directly and never synthesises an `argv`.
+
+```python
+from pysod import run                      # the compiled side
+from pysod.mace import confselect, trainlocal
+
+run.comb(project)                          # enumerate; skipped if already done
+chosen = confselect.select(project, fraction=0.10, include=["endmembers"])
+run.gener(project / "n04", choose=chosen.indices_by_level()["n04"])
+```
+
+Two properties hold throughout. A failure raises rather than returning quietly
+— `pysod.run` exists largely because Jupyter's `!command` discards the exit
+status — and a step whose work is already done reports that instead of
+repeating or refusing it, so a workflow with DFT in the middle can be resumed.
+The settings files are a command-line feature: a Python caller passes its
+arguments as arguments, and nothing is read from a YAML file behind its back.
 
 ## Installation
 
-Not installed by `make`. Create a dedicated conda environment — everything
-below is on PyPI:
+Nothing to install to *use* it from the wrappers: they find the package beside
+themselves. Install it to import `pysod` from a notebook or your own script:
+
+```bash
+$SOD_PYTHON -m pip install ".[mace]"    # from the SOD directory; or make install-python
+```
+
+`$SOD_PYTHON -m pip`, never a bare `pip` — installing into a different
+interpreter from the one the wrappers use is the likeliest way to end up with a
+package that is installed and never found. The extras are the dependency tiers:
+none for the stdlib-only tools, `[ce]` for NumPy cluster expansion fitting,
+ `[mace]` for descriptors, selection,
+fine-tuning and per-atom properties, `[alchemi]` for the batched evaluation and
+relaxation `sod_mace_run.sh` uses. `make install` does not copy this package
+anywhere, so there is only ever one of it.
+
+The heavy stack itself is not installed by `make`. Create a dedicated conda
+environment — everything below is on PyPI:
 
 ```bash
 conda create -n nvalchemi python=3.12
@@ -43,7 +127,7 @@ python -c "import torch, ase, mace, nvalchemi; print(torch.cuda.is_available())"
 
 On CUDA 13 the cuEquivariance ops wheel needs its libraries on
 `LD_LIBRARY_PATH` before the process starts (otherwise `libnvrtc.so.13` may not
-resolve). `sod_mace.py` handles this itself by re-executing once with the path
+resolve). `mace/run.py` handles this itself by re-executing once with the path
 prepended — no shell setup required.
 
 ## Dependencies
@@ -60,10 +144,10 @@ The stack these tools were developed and validated against:
 | ASE | 3.29.0 |
 | cuequivariance, cuequivariance-torch | 0.11.1 |
 
-`nvalchemi-toolkit` **0.2.0 specifically**: `mace_backend.py` calls a few private
+`nvalchemi-toolkit` **0.2.0 specifically**: `mace/backend.py` calls a few private
 APIs of that release, which is deliberate — the public hook dispatch does not fit
 the explicit evaluation loop. The authoritative list is `PRIVATE_APIS` in
-`mace_backend.py`; it is not repeated here, because a copied list is the thing
+`mace/backend.py`; it is not repeated here, because a copied list is the thing
 that goes stale. `check_private_api()` verifies every entry before a run starts,
 so an incompatible toolkit gives an error naming the missing attribute instead of
 an `AttributeError` minutes into a relaxation, and `bin/sod_run_tests.sh` runs the
@@ -72,31 +156,49 @@ same check (it skips when the stack is absent).
 cuEquivariance is optional and detected at runtime; without it the plain e3nn
 backend is used. CUDA is optional too (`-device cpu`).
 
+`sod_mace_finetune.sh` needs the **full** stack, `nvalchemi-toolkit` included:
+it trains through ALCHEMI's `FineTuningStrategy`. Its `scan` subcommand is the
+exception and runs on the smaller stack below, which is deliberate — checking
+what reference data a tree holds should not require a GPU machine.
+
+`sod_mace_trainlocal.sh` and `sod_mace_confselect.sh` need a **smaller** stack
+than `sod_mace_run.sh`: numpy,
+torch, ASE and mace-torch, but **not** `nvalchemi-toolkit`. It extracts frozen
+descriptors through MACE's own calculator rather than through ALCHEMI, so it
+runs perfectly well on a machine with no GPU and no ALCHEMI installed. Its
+wrappers probe for exactly that smaller set.
+
+scikit-learn is **not** a dependency. The ridge readout is solved directly from
+the SVD, which keeps the runtime stack small and leaves scikit-learn free to act
+as an independent oracle in `bin/sod_run_tests.sh`: when it is installed the
+regression test checks our coefficients against `sklearn.linear_model.Ridge`,
+and when it is not it falls back to the penalised normal equations.
+
 ## Running
 
-Use the wrapper `bin/sod_mace.sh`, like every other SOD tool. Tell it which
+Use the wrapper `bin/sod_mace_run.sh`, like every other SOD tool. Tell it which
 interpreter has the dependencies — no `conda activate` needed:
 
 ```bash
 export SOD_PYTHON=~/miniconda3/envs/nvalchemi/bin/python
-sod_mace.sh
+sod_mace_run.sh
 ```
 
 Put that `export` in your `~/.bashrc` and it is a one-time setup. The wrapper
 checks the stack is importable and fails with an actionable message otherwise.
 
-`sod_mace.sh` follows the same two invocation modes as the `sod_*_ener.sh`
+`sod_mace_run.sh` follows the same two invocation modes as the `sod_*_ener.sh`
 collectors:
 
 ```bash
-cd SODPROJECT      && sod_mace.sh        # every nXX/ level in turn
-cd SODPROJECT/n04  && sod_mace.sh        # that level only
-sod_mace.sh n04                          # a named level
+cd SODPROJECT      && sod_mace_run.sh        # every nXX/ level in turn
+cd SODPROJECT/n04  && sod_mace_run.sh        # that level only
+sod_mace_run.sh n04                          # a named level
 ```
 
 ### Settings file
 
-Options can be set in a `mace_settings.yaml` file instead of on the command
+Options can be set in a `mace_run_settings.yaml` file instead of on the command
 line. A copy in `nXX/` takes priority over one in SODPROJECT, matching the
 `INSQS` convention; anything given on the command line overrides the file.
 
@@ -150,14 +252,37 @@ Common options (single-dash, matching SOD's house style):
 2  -372.7885131836
 ```
 
-**Existing MACE result files are never overwritten without `-force`**. This
-includes `ENERGIES`, `ENTHALPIES`, `MACE_RELAXATION.dat`, `CELL` when requested,
-and `cYY/relaxed.cif` or `cYY/relaxed_POSCAR`. A rerun narrower than the one
-before it also refuses to leave the wider run's summary files behind: a
-single-point rerun reports the previous `MACE_RELAXATION.dat`, one without
-`-lattice` reports the previous `CELL`, and `-force` removes them. Only these
-level summaries are treated as stale — relaxed structures are inputs for later
-work, so they are never removed on your behalf.
+**Existing MACE result files from a different calculation are never overwritten
+without `-force`**. This includes `ENERGIES`, `ENTHALPIES`,
+`MACE_RELAXATION.dat`, `CELL` when requested, and `cYY/relaxed.cif` or
+`cYY/relaxed_POSCAR`. Results from *this* calculation are continued instead:
+`ENERGIES` carries a `# resume:` line recording what its numbers were computed
+with, and a rerun with the same settings computes only the configurations that
+are not already finished.
+
+**Results are written as they finish**, not at the end of the level: each
+relaxed structure the moment its configuration leaves the batch, and
+`ENERGIES`, `MACE_RELAXATION.dat` and `ENTHALPIES` every 30 seconds with
+everything done so far — together, since a configuration counts as done only
+when it has all of them. A run killed part way therefore resumes from its last
+flush, and a long level prints progress. `CELL` is written once at the end,
+because its rows are positional and a partial one would be meaningless.
+
+A rerun narrower than the one
+before it also refuses to leave the wider run's summary files behind, *when it
+is going to rewrite the energies they belong to*: a single-point rerun reports
+the previous `MACE_RELAXATION.dat`, one without `-lattice` reports the previous
+`CELL`, and `-force` removes them. On a level that is finished — every
+configuration already done — nothing can go stale, since the summaries came
+from the very relaxed structures those energies came from, so such a rerun is
+allowed and changes nothing. Only these level summaries are treated as stale —
+relaxed structures are inputs for later work, so they are never removed on your
+behalf.
+
+In the other direction, adding `-lattice` to a finished run is cheap and does
+what you asked: the cells are read back from the relaxed structures, so `CELL`
+is written without recomputing anything. `sod_cell2data.sh` then converts it
+into the `DATA` file `sod_stat.sh` averages.
 
 ### Variable-cell relaxation
 
@@ -189,7 +314,7 @@ is unsafe here: changing the periodic cell can bring new neighbours inside the
 model cutoff even when Cartesian atomic positions barely move.
 
 `-lattice` writes `nXX/CELL` in the same format as `sod_vasp_cell.sh`; see
-`cellparams.py`, which reproduces the committed DFT `CELL` of
+`cell.py`, which reproduces the committed DFT `CELL` of
 `example01/FILER11_vasp/n04` exactly.
 
 Because `CELL` has no configuration-index column, MACE, VASP, and GULP write it
@@ -283,8 +408,10 @@ statistical-mechanical analysis.
 
 ## Tests
 
-`bin/sod_run_tests.sh` includes three `sod_mace` cases that skip unless the
-stack is importable. Point it at the right interpreter:
+`bin/sod_run_tests.sh` includes several `sod_mace` cases that skip unless the
+stack is importable. The `sod_mace_finetune` cases are deliberately cheap: frame
+sampling, splits and energy alignment are pure numpy, discovery builds its own
+ASE-trajectory fixture, and the wrapper case runs `scan`, which loads no model. Point it at the right interpreter:
 
 ```bash
 SOD_PYTHON=~/miniconda3/envs/nvalchemi/bin/python bin/sod_run_tests.sh

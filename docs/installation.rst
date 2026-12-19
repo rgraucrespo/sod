@@ -4,8 +4,13 @@ Installation
 Requirements
 ------------
 
-SOD is distributed as a source archive and built with GNU Make and a modern
-Fortran compiler.
+SOD is distributed as a source archive and is built from two layers. The
+enumeration, sampling and statistical-mechanics programs are compiled from
+Fortran source with GNU Make; the ``pysod`` Python layer adds project setup from
+a CIF, calculator output readers and the MACE machine-learning tools. The Python
+layer is optional, installed separately, and nothing in the compiled side
+depends on it — so the requirements below are all that a complete, working SOD
+installation needs.
 
 The minimum requirements are:
 
@@ -14,12 +19,18 @@ The minimum requirements are:
   — tested with ``gfortran`` 9.x and later
 
 Older Fortran compilers may not support the allocatable array and derived-type
-features used in SOD.
+features used in the compiled programs.
+
+Optional, for the Python layer only:
+
+- **Python 3.9 or later**. ``sod_cif2sod.sh``, ``sod_vasp_nmr.sh`` and
+  ``sod_atomdata2peaks.sh`` need nothing beyond the standard library; the MACE
+  tools need the stack pinned in :doc:`mace` and ``pysod/README.md``.
 
 Obtaining the source
 --------------------
 
-Download the SOD release archive, for example ``sod0.92.tar.gz``, and copy it
+Download the SOD release archive, for example ``sod0.93.tar.gz``, and copy it
 to a directory that will contain the installation. Let this parent directory be
 called ``ROOTSOD``.
 
@@ -30,14 +41,14 @@ Unpack the archive with:
    tar xzvf sod(version).tar.gz
 
 This creates a versioned SOD directory inside ``ROOTSOD``, for example
-``ROOTSOD/sod0.92/``.
+``ROOTSOD/sod0.93/``.
 
 Source tree
 -----------
 
 In the released package:
 
-- ``sod/src/`` contains the Fortran source code
+- ``sod/src/`` contains the Fortran source of the compiled programs
 - ``sod/bin/`` contains the compiled binaries and the shell wrappers
 - ``sod/sgo/`` contains the space-group operator library
 - ``sod/pysod/`` contains the optional Python tools (see :doc:`mace`)
@@ -54,7 +65,8 @@ Change into the unpacked SOD directory and compile all executables with:
    cd ROOTSOD/sod(version)
    make all
 
-This builds the executables in the ``bin`` directory.
+This builds the executables in the ``bin`` directory with ``-O2``. Use
+``make DEBUG=1`` for runtime checks and debug symbols.
 
 To install executables and scripts system-wide (default prefix ``/usr/local``):
 
@@ -62,6 +74,11 @@ To install executables and scripts system-wide (default prefix ``/usr/local``):
 
    make install              # installs to /usr/local/bin
    make install PREFIX=/opt  # installs to /opt/bin
+
+``make install`` installs the compiled programs and wrappers. The Python
+wrappers in a source tree can find the bundled ``pysod`` package. CIF import
+and other standard-library workflows need only Python 3. The MACE tools also
+need the optional dependencies described below.
 
 To remove build products, run:
 
@@ -134,7 +151,32 @@ environment keeps that stack isolated from the system Python:
    pip install cuequivariance-torch cuequivariance-ops-torch-cu13
 
 All of these are on PyPI.  ALCHEMI requires Python 3.11-3.13.  A GPU is
-optional — ``sod_mace.py -device cpu`` works without CUDA, just slowly.
+optional — ``sod_mace_run.sh -device cpu`` works without CUDA, just slowly.
+
+Installing ``pysod`` itself
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Running the tools out of a source tree needs nothing: the wrappers put the
+package on ``PYTHONPATH`` themselves.  Installing it is for everything else —
+importing ``pysod`` from a notebook or a script of your own, from any directory:
+
+.. code-block:: bash
+
+   $SOD_PYTHON -m pip install ".[mace]"      # from the SOD directory
+   make install-python                        # the same command, as a target
+
+``$SOD_PYTHON -m pip``, never a bare ``pip``: installing into a different
+interpreter from the one the wrappers use is the likeliest way to end up with a
+package that is installed and never found.  The extras follow the dependency
+tiers — no extra at all for the stdlib-only tools, ``[mace]`` for descriptors,
+selection and fine-tuning, ``[alchemi]`` for the batched evaluation and
+relaxation that ``sod_mace_run.sh`` uses.
+
+Order matters, and pip cannot enforce it: ``pip install pysod`` on its own gives
+a library that reads and writes SOD's files but cannot enumerate or sample
+anything, because the compiled programs are built by ``make``.  ``pysod.run``
+looks for them on ``PATH`` or at ``SOD_BIN`` and says what to build when they
+are missing.
 
 Verify the environment with:
 
@@ -142,7 +184,7 @@ Verify the environment with:
 
    python -c "import torch, ase, mace, nvalchemi; print(torch.cuda.is_available())"
 
-The tools are driven through ``bin/sod_mace.sh`` like every other SOD program.
+The tools are driven through ``bin/sod_mace_run.sh`` like every other SOD program.
 The environment does **not** need activating; instead tell the wrapper which
 interpreter to use, once, in your ``~/.bashrc``:
 
@@ -160,7 +202,7 @@ To include the ``sod_mace`` case when running the regression suite, point
 The versions this stack was developed and validated against are listed in
 ``pysod/README.md``, which is the only place they are recorded.  ``sod_mace``
 also depends on a few private APIs of ``nvalchemi-toolkit`` 0.2.0; they are
-listed in ``PRIVATE_APIS`` in ``pysod/mace_backend.py`` and checked before every
+listed in ``PRIVATE_APIS`` in ``pysod/mace/backend.py`` and checked before every
 run, so an incompatible toolkit fails at startup naming the missing attribute
 rather than part-way through a relaxation.  ``bin/sod_run_tests.sh`` runs the
 same check, so an upgrade that breaks it shows up in ``make test``.
@@ -176,11 +218,11 @@ bare executables directly):
 - ``sod_stat.sh`` — canonical statistical analysis
 - ``sod_gcstat.sh`` — grand-canonical statistical analysis
 - ``sod_cpme.sh`` — CPME Hamiltonian fitting and evaluation
-- ``sod_mc.sh`` — Monte Carlo sampling using the CPME Hamiltonian
-- ``sod_mcstat.sh`` — thermodynamic integration over MC temperatures (run from ``nXX/``)
+- ``sod_mc.sh`` — Monte Carlo sampling with CPME or CE (see :doc:`cpme_mc`)
+- ``sod_mcstat.sh`` — thermodynamic integration of CPME or CE Monte Carlo outputs (run from ``nXX/``)
 - ``sod_sqs.sh`` / ``sod_gqs.sh`` — SQS/GQS quasirandom structure identification
 - ``sod_gener.sh`` — regenerate calculator input files after changing ``FILER`` or a template
-- ``sod_mace.sh`` — MACE machine-learning-potential energies and relaxation (optional; see :doc:`mace`)
+- ``sod_mace_run.sh`` — MACE machine-learning-potential energies and relaxation (optional; see :doc:`mace`)
 - ``sod_random.sh`` — uniform random sampling of configuration space (see :doc:`random`)
 
 A local copy of this documentation can be built with ``make docs`` (which runs

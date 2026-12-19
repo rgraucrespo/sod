@@ -56,7 +56,7 @@ process_level() {
   # With no Pressure*volume line anywhere the level was run at zero pressure, where
   # H = E exactly. Writing ENTHALPIES would only duplicate ENERGIES, so skip it
   # and clear any file left by an earlier constant-pressure run. This matches
-  # sod_mace.sh, which writes ENTHALPIES only for nonzero -pressure.
+  # sod_mace_run.sh, which writes ENTHALPIES only for nonzero -pressure.
   if [ "$n_written" -eq 0 ] && [ "$n_outputs" -gt 0 ]; then
     rm -f "$enthalpies_file"
     echo "Note: not writing ${level_label}ENTHALPIES: no Pressure*volume line found, so the level was run at zero pressure and H = E."

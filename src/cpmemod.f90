@@ -20,6 +20,7 @@
 
 module cpmemod
   use iso_fortran_env, only: real64, int64, error_unit
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   use structwriters
   use insod_reader,    only: insod_t, read_insod
   use ensemble_io,     only: read_ensemble, write_ensemble, read_energies_file
@@ -111,7 +112,7 @@ module cpmemod
   public :: cpme_get_alpha_eta
   public :: cpme_get_choice
   public :: canonicalize_config
-  public :: apply_epsilon_energy
+  public :: apply_epsilon_energy, cpme_reference
   public :: apply_epsilon_energy_decomp
   public :: mc_insertion_sort
   public :: compute_config_degeneracy
@@ -609,6 +610,7 @@ contains
     model_tmp_path = trim(cpme_model_filename)//'.tmp'
     level_model_tmp_path = trim(level_dir)//'/'//trim(cpme_model_filename)//'.tmp'
     call cpme_preload_recalibration(target_level, ok)
+    if (.not. ok) error stop 'CPME calibration failed'
     model_path = trim(cpme_model_filename)
     inquire(file=trim(model_path), exist=have_model)
 
@@ -1812,13 +1814,19 @@ contains
     if (idx > 0) value = aval(idx)
   end function get_sorted_quad_value
 
-  subroutine format_level_directory(level, dirname)
+  subroutine format_level_directory(level, dirname, site_count)
     integer, intent(in) :: level
     character(len=*), intent(out) :: dirname
     character(len=32) :: tag
-    integer :: width
+    integer, optional, intent(in) :: site_count
+    integer :: width, sites
 
-    width = max(2, count_digits(max(1, npos)))
+    if (present(site_count)) then
+      sites = site_count
+    else
+      sites = npos
+    end if
+    width = max(2, count_digits(max(1, sites)))
     call zero_pad_integer(level, width, tag)
     dirname = 'n'//trim(tag)
   end subroutine format_level_directory
@@ -1925,7 +1933,7 @@ contains
     !  alpha > 1 guarantees continuous first derivatives at the boundaries.
     integer, intent(in) :: level, total_sites
     real(real64), intent(out) :: weight_low, weight_high
-    real(real64) :: x, xref, span, u, rho, a0, aN
+    real(real64) :: x, xref, span, log_ratio, ratio
 
     if (total_sites <= 0) then
       weight_low = 1.0_real64; weight_high = 0.0_real64
@@ -1944,17 +1952,17 @@ contains
       else
         weight_low = 0.5_real64; weight_high = 0.5_real64
       end if
-    else if (x <= xref) then
+    else if (level <= cpme_order_cap) then
       weight_low = 1.0_real64; weight_high = 0.0_real64
-    else if (x >= 1.0_real64 - xref) then
+    else if (level >= total_sites-cpme_order_cap) then
       weight_low = 0.0_real64; weight_high = 1.0_real64
     else
-      u   = (x - xref) / span
-      rho = exp(eta_hybrid)
-      a0  = rho * (1.0_real64 - u)**alpha_hybrid
-      aN  = u**alpha_hybrid
-      weight_low  = a0 / (a0 + aN)
-      weight_high = aN / (a0 + aN)
+      ! Logistic form avoids overflowing exp(eta) and underflowing both powers.
+      log_ratio = eta_hybrid + alpha_hybrid * log(real(total_sites-level-cpme_order_cap,real64) / &
+        real(level-cpme_order_cap,real64))
+      ratio = exp(-abs(log_ratio))
+      weight_low = merge(1.0_real64,ratio,log_ratio >= 0)/(1+ratio)
+      weight_high = merge(ratio,1.0_real64,log_ratio >= 0)/(1+ratio)
     end if
   end subroutine level_blend_weights
 
@@ -2687,6 +2695,8 @@ contains
     if (.not. lk) then; close(unit_in); return; end if
     read(line, *, iostat=ios) alpha_out, eta_out
     if (ios /= 0) then; close(unit_in); return; end if
+    if (.not. all(ieee_is_finite([alpha_out,eta_out,eps_low_out(0:order_cap),eps_high_out(0:order_cap)]))) &
+      error stop 'Non-finite CPME model parameter'
     if (alpha_out <= 0.0_real64) then
       write(*,'(A,F10.4,A)') ' > Error: CPMEh_alpha = ', alpha_out, ' must be positive.'
       stop 1
@@ -3368,6 +3378,66 @@ contains
     omega = nop / stab_count
   end subroutine compute_config_degeneracy
 
+  ! Serialize the loaded coefficients, including fitted scales, while
+  ! computing the uniform fixed-composition expectation of each order.
+  subroutine cpme_reference(unit,level,energy)
+    integer, intent(in) :: unit,level
+    real(real64), intent(out) :: energy
+    real(real64) :: lo(4),hi(4),p,q
+    integer :: k,i
+
+    write(unit) npos,level,target_species,target_atini,eqmatrix,cpme_choice,cpme_order_cap, &
+      max_low_order,max_high_order,high_base_loaded,alpha_hybrid,eta_hybrid,eps_low,eps_high,v0_low,v0_high
+    lo = 0
+    hi = 0
+    if (allocated(V1_low)) then
+      write(unit) V1_low
+      lo(1) = sum(V1_low)
+    end if
+    if (allocated(V2_low)) then
+      write(unit) V2_low
+      do i = 2,npos
+        lo(2) = lo(2) + sum(V2_low(:i-1,i))
+      end do
+    end if
+    if (allocated(V3_val_low)) then
+      write(unit) size(V3_val_low),V3_key_low,V3_val_low
+      lo(3) = sum(V3_val_low)
+    end if
+    if (allocated(V4_val_low)) then
+      write(unit) size(V4_val_low),V4_key_low,V4_val_low
+      lo(4) = sum(V4_val_low)
+    end if
+    if (allocated(V1_high)) then
+      write(unit) V1_high
+      hi(1) = sum(V1_high)
+    end if
+    if (allocated(V2_high)) then
+      write(unit) V2_high
+      do i = 2,npos
+        hi(2) = hi(2) + sum(V2_high(:i-1,i))
+      end do
+    end if
+    if (allocated(V3_val_high)) then
+      write(unit) size(V3_val_high),V3_key_high,V3_val_high
+      hi(3) = sum(V3_val_high)
+    end if
+    if (allocated(V4_val_high)) then
+      write(unit) size(V4_val_high),V4_key_high,V4_val_high
+      hi(4) = sum(V4_val_high)
+    end if
+    ! Probability that k distinct sites are all substituted (or all holes).
+    p = 1
+    q = 1
+    do k = 1,min(4,npos)
+      p = p*(level-k+1)/(npos-k+1)
+      q = q*(npos-level-k+1)/(npos-k+1)
+      lo(k) = lo(k)*p
+      hi(k) = hi(k)*q
+    end do
+    call apply_epsilon_energy(level,lo,hi,energy)
+  end subroutine
+
   ! ---------------------------------------------------------------------------
   !  Apply epsilon renormalisation (§3.2) and alpha/eta power-law hybrid weighting
   !  to the per-order Hamiltonian contributions → calibrated energy.
@@ -3555,14 +3625,15 @@ contains
     call read_cpme_model(model_path, cpme_ch, order_cap, n_calib_req, &
       calib_list_read, n_calib_list_read, alpha_read, eta_read, eps_low_read, eps_high_read, ok)
     if (.not. ok) then
-      write(*,'(A,A,A)') ' > Warning: could not parse ', trim(cpme_model_filename), '; using defaults (CPMEh, eps=1, alpha=2, eta=0).'
-      ok = .true.
+      write(error_unit,'(A,A)') ' Invalid CPME model: ',trim(model_path)
       return
     end if
 
     calib_config_list = calib_list_read
     n_calib_list      = n_calib_list_read
 
+    if (cpme_ch == 1 .and. (.not. high_base_loaded .or. max_high_order < 1)) &
+      error stop 'CPME1 requires high-side reference data for zero and one hole'
     cpme_choice    = cpme_ch
     cpme_order_cap = order_cap
     eff_low_ord   = min(max_low_order,  cpme_order_cap)
@@ -3579,14 +3650,16 @@ contains
     write(*,'(A,I0,A,I0,A)') ' > Effective order applied: low=', eff_low_ord, ', high=', eff_high_ord, '.'
     call check_target_vs_reference(target_level, cpme_choice, eff_low_ord, eff_high_ord)
 
+    ! --- Alpha/eta (CPMEh only, manual) ---
+    if (cpme_ch == 2) then
+      alpha_hybrid = alpha_read
+      eta_hybrid   = eta_read
+    end if
+
     if (n_calib_req == 0) then
       if (cpme_ch == 0 .or. cpme_ch == 2) eps_low(0:eff_low_ord)  = eps_low_read(0:eff_low_ord)
       if (cpme_ch == 1 .or. cpme_ch == 2) then
         if (high_base_loaded) eps_high(0:eff_high_ord) = eps_high_read(0:eff_high_ord)
-      end if
-      if (cpme_ch == 2) then
-        alpha_hybrid = alpha_read
-        eta_hybrid   = eta_read
       end if
       cpme_calibration_applied = .true.
       write(*,'(A,A,A)', advance='no') ' > eps read from ', trim(cpme_model_filename), ' (n_calib=0).'
@@ -3800,12 +3873,6 @@ contains
         write(*,'(A,I0,A,F9.5,A,F9.5,A)') ' > CPMEh RMSE (', n_use, ' configs): ', &
           rms_before_cpmeh, ' -> ', rms_after_cpmeh, ' eV'
       end if
-    end if
-
-    ! --- Alpha/eta (CPMEh only, manual) ---
-    if (cpme_ch == 2) then
-      alpha_hybrid = alpha_read
-      eta_hybrid   = eta_read
     end if
 
     if (allocated(calib_low_contribs))  deallocate(calib_low_contribs)

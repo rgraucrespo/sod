@@ -1,5 +1,5 @@
 #!/bin/bash
-# sod_mc.sh — Metropolis Monte Carlo sampling with SOD's CPME Hamiltonian.
+# sod_mc.sh — Metropolis Monte Carlo sampling with SOD's CPME or CE Hamiltonian.
 #
 # This script calls mcsod, which uses the Constrained Periodic Motif Expansion (CPME) effective
 # Hamiltonian to estimate energies during a Metropolis MC walk and outputs ENSEMBLE
@@ -10,7 +10,7 @@
 # USAGE
 #   sod_mc.sh [-model <filename>]
 #
-#   -model <filename>   Use a named model file instead of the default cpme.model.
+#   -model <filename>   Use a named model file instead of the default cpme.model or ce.model.
 #                       Example: sod_mc.sh -model cpme_12.model
 #
 #   Run from the SODPROJECT directory, i.e. the directory that contains:
@@ -28,6 +28,10 @@
 #
 # OUTPUT
 #     nXX/MCT_TTTK/CPMEx/{ENSEMBLE, ENERGIES, OUTMC, MCTRACE}
+#     nXX/MCT_TTTK/CE/{OUTMC, MCTRACE} with hamiltonian CE in INMC.
+#     nXX/MCT_TTTK/CE_lambda/OUTMC with lambda_ladder K and one temperature.
+#     nXX/MCT_TTTK/CE_cells/NAxNBxNC/OUTMC with critical_scan and CE_CELLS.
+#     SOD_MC_JOBS sets the maximum number of concurrent critical scan cells or coupling points.
 #
 # Recalibration is controlled by cpme.model and nXX/ENERGIES.
 
@@ -36,20 +40,68 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export PATH="${SCRIPT_DIR}:${PATH}"
 . "${SCRIPT_DIR}/sod_common.sh"
 
-SODPROJECT="$(sod_require_project_root "$PWD")" || exit 1
-cd "$SODPROJECT" || exit 1
+sod_show_help "$@" <<'HELP' && exit 0
+Usage: sod_mc.sh [-model FILE]
+
+Run from SODPROJECT with INSOD, SGO, INMC and TEMPERATURES. INMC chooses CPME
+or CE. CPME uses reference ENERGIES and optionally cpme.model. CE needs a
+fitted ce.model. Writes sampling results under nXX/MCT_*K/.
+HELP
+
 
 sod_parse_model_args "$@" || exit 1
+
+SODPROJECT="$(sod_require_project_root "$PWD")" || exit 1
+cd "$SODPROJECT" || exit 1
 
 clear
 
 # Check that required input files are present before launching
-for reqfile in INMC INSOD SGO EQMATRIX; do
+for reqfile in INMC INSOD SGO; do
   if [ ! -f "$reqfile" ]; then
     echo "Error: required file '$reqfile' not found in SODPROJECT/."
     exit 1
   fi
 done
+if [ ! -f TEMPERATURES ]; then
+  echo "Error: TEMPERATURES not found for Metropolis sampling."
+  exit 1
+fi
+# The optional eighth data line selects the Hamiltonian. CE needs only the
+# fitted model and parent geometry, so bypass CPME geometry and energy setup.
+hamiltonian=$(awk '
+  /^[[:space:]]*($|#)/ { next }
+  ++n == 8 { if (NF >= 2 && tolower($1) == "hamiltonian") print toupper($2); else print "?"; exit }
+' INMC)
+case "$hamiltonian" in
+  CE)
+    if [[ ${SOD_MC_JOBS:-1} != 1 ]] && grep -Eiq '^[[:space:]]*(critical_scan|lambda_ladder)([[:space:]]|$)' INMC; then
+      if [[ ! $SOD_MC_JOBS =~ ^[1-9][0-9]*$ ]]; then
+        echo 'Error: SOD_MC_JOBS must be a positive integer.' >&2
+        exit 1
+      fi
+      if grep -Eiq '^[[:space:]]*critical_scan([[:space:]]|$)' INMC; then
+        if ! cell_list=$(mcsod "${SOD_MODEL_ARGS[@]}" -list-critical-cells); then
+          printf '%s\n' "$cell_list"
+          exit 1
+        fi
+        printf '%s\n' "$cell_list" | awk '$1 == "critical_cell" {print $2, $3, $4}' |
+          xargs -n 3 -P "$SOD_MC_JOBS" mcsod "${SOD_MODEL_ARGS[@]}" -critical-cell
+        exit $?
+      fi
+      prepared=$(mcsod "${SOD_MODEL_ARGS[@]}" -prepare-lambda) || exit 1
+      read -r lambda_run lambda_steps < <(awk '$1 == "lambda_run" && NF == 3 {print $2, $3}' <<< "$prepared") || exit 1
+      awk -v steps="$lambda_steps" 'BEGIN {for (k=1; k<=steps; k++) print k}' |
+        xargs -n 1 -P "$SOD_MC_JOBS" mcsod "${SOD_MODEL_ARGS[@]}" -lambda-point "$lambda_run" || exit 1
+      exec mcsod "${SOD_MODEL_ARGS[@]}" -finish-lambda "$lambda_run"
+    fi
+    exec mcsod "${SOD_MODEL_ARGS[@]}"
+    ;;
+  CPME|"") ;;
+  *) echo "Error: expected hamiltonian CE or hamiltonian CPME in INMC." >&2; exit 1 ;;
+esac
+
+sod_ensure_symmetry "$SODPROJECT" || exit 1
 
 # Metropolis sampling drives the walk with the CPME effective Hamiltonian, so it
 # requires the reference training data and a list of temperatures.
@@ -64,15 +116,4 @@ if [ -z "$n0dir" ] || [ -z "$n1dir" ] || [ -z "$n2dir" ] || \
   echo "These are the minimum training data for the CPME effective Hamiltonian."
   exit 1
 fi
-if [ ! -f TEMPERATURES ]; then
-  echo "Error: TEMPERATURES not found for Metropolis sampling."
-  exit 1
-fi
-while read -r temp rest; do
-  case "$temp" in
-    ""|\#*) continue ;;
-  esac
-  mcsod "${SOD_MODEL_ARGS[@]}" "$temp" || exit 1
-done < TEMPERATURES
-
-exit 0
+exec mcsod "${SOD_MODEL_ARGS[@]}"

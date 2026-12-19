@@ -20,31 +20,35 @@
 
 program gcstatsod
 
-  use iso_fortran_env, only: real64
+  use iso_fortran_env, only: real64, error_unit, iostat_end, iostat_eor
+  use ieee_arithmetic, only: ieee_is_finite, ieee_value, ieee_quiet_nan
   use ensemble_io,     only: read_energies_file
   implicit none
 
-  integer, parameter :: nconfmax = 1000000, ncolmax = 10, npointsmax = 800, ntempmax = 1000, nensemblesmax = 1000, nbismax = 1000
-  real(real64), parameter :: kb = 8.61734e-5_real64, tolprob = 1.0e-12_real64, tolminspec = 1.0e-6_real64, eva3togpa = 160.2176621_real64
+  integer, parameter :: npointsmax = 800, ntempmax = 1000, nensemblesmax = 1000, nbismax = 1000
+  ! CODATA: k_B = 1.380649e-23 J/K divided by e = 1.602176634e-19 C, both
+  ! exact since the 2019 SI redefinition.  mcsod and mcstatsod have always
+  ! used this value; statsod, gcstatsod, gqssod and combsod carried
+  ! 8.61734e-5 until 0.93, which differs by 8e-7 relative.
+  real(real64), parameter :: kb = 8.617333262e-5_real64, composition_tol = 1.0e-10_real64, tolminspec = 1.0e-6_real64, eva3togpa = 160.2176621_real64
   integer :: m, auxm, ncol, col, tt, ntt, nsubs, nbis, npoints, point
-  integer :: memin, nsubsemin, iostatus
-  real(real64)  :: emin, maxspec
+  integer :: iostatus
+  real(real64) :: emin, maxspec, energy_origin, thermal_energy, partition
   integer :: nsubsmin, nsubsmax, nconfigmax
-  real(real64), dimension(:), allocatable :: z, e, f, s, t, gpot
+  real(real64), dimension(:), allocatable :: e, f, s
+  real(real64) :: t(ntempmax)
   real(real64) :: einf, sinf
   real(real64), dimension(:, :, :), allocatable :: data
-  real(real64), dimension(ncolmax, ntempmax) :: avedata
+  real(real64), allocatable :: avedata(:,:), avedatainf(:)
   real(real64), dimension(:, :, :), allocatable :: spec
   real(real64), dimension(npointsmax, ntempmax) :: avespec
-  real(real64), dimension(ncolmax) :: avedatainf
   real(real64), dimension(:), allocatable :: xspec, avespecinf
 
   logical :: temperatures_exists, data_exists, ingc_exists, spectra_exists, booldata, boolspec
-  real(real64) :: xormuvalue, x, xeq, mu, nx, oldmu
+  real(real64) :: xormuvalue, x, xeq, mu, nx
   character(len=2) :: xormu
   character(len=11) :: filenameout
   integer :: kpos_gc, kpos2_gc
-  character(len=15) :: auxstring
   character(len=11) :: filenameene
   character(len=200) :: ensemble_line
   character(len=9), dimension(:), allocatable :: filenamedat
@@ -57,20 +61,14 @@ program gcstatsod
 !REAL (kind=8),DIMENSION(0:NENSEMBLESMAX,NCONFMAX,NTEMPMAX)  :: p
   real(real64), dimension(:, :, :), allocatable  :: p
   real(real64), dimension(0:nensemblesmax, ntempmax)  :: pn
-  integer :: omegasum
-  real(real64)  :: naver, eneaver, epsilona, epsilonb, epsilon, e0
-  real(real64)  :: a0, a1, a2, b0, b1, b2
-  real(real64)  :: momentaa0, momentaa1, momentaa2, momentab0, momentab1, momentab2
-  real(real64)  :: a11, a12, a21, a22, bb1, bb2, alpha, beta
-  real(real64), dimension(0:nensemblesmax)  :: qn, c, tau
-  real(real64), dimension(:, :), allocatable  :: pinf
-  real(real64), parameter :: tolmu = 1.0e-10, tolq = 1.0e-10
-  real(real64) valpolynom, qtest
-  real(real64) valpolynomnew, r1, r2, qa, qb, q, va, vb
+  real(real64), dimension(0:nensemblesmax) :: qninf, winf
+  real(real64) :: logqinf, logqa, logqb, finfa, finfb, finfm, shiftinf, zinf
+  real(real64), dimension(:, :), allocatable :: pinf
+  real(real64), parameter :: tolq = 1.0e-10_real64
   real(real64) lambda, v0, v1, bv, bm0, bm1, bb, vol, bm, voln, xn, eta
   real(real64), dimension(0:nensemblesmax)  :: evsc
 
-  write (*, '(A)') "SOD (Site-Occupancy Disorder) version 0.92 - gcstatsod"
+  write (*, '(A)') "SOD (Site-Occupancy Disorder) version 0.93 - gcstatsod"
   write (*, *) " > Grand-canonical statistical analysis..."
   write (*, *) ""
 
@@ -78,41 +76,18 @@ program gcstatsod
 
   inquire (file="TEMPERATURES", exist=temperatures_exists)
 
-  ntt = 2 !this is the value by defect if TEMPERATURES does not exist
-
   if (temperatures_exists) then
-    write (*, *) " > TEMPERATURES file found."
-    open (unit=10, file="TEMPERATURES", status='OLD', action='READ', iostat=iostatus)
-    ntt = 0
-    do
-      read (10, '(A)', iostat=iostatus) auxstring
-      if (iostatus /= 0) exit
-      ntt = ntt + 1
-    end do
+    call load_temperatures()
   else
     write (*, *) " > TEMPERATURES file not found: analysis will be done at 300 K and 1000 K."
+    ntt = 2
+    t(1:ntt) = [300.0_real64, 1000.0_real64]
   end if
 
-  call random_seed()
-
 !Allocating arrays with tt as index
-  allocate (t(1:ntt))
-  allocate (z(1:ntt))
   allocate (e(1:ntt))
   allocate (f(1:ntt))
   allocate (s(1:ntt))
-  allocate (gpot(1:ntt))
-
-  if (temperatures_exists) then
-    rewind (10)
-    do tt = 1, ntt
-      read (10, *) t(tt)
-    end do
-    close (10)
-  else
-    t(1) = 300.0
-    t(2) = 1000.0
-  end if
 
   !Reading the INGC input file
 
@@ -153,6 +128,10 @@ program gcstatsod
   allocate (filenamedat(0:nsubsmax))
   allocate (filenamespec(0:nsubsmax))
   allocate (mm(0:nsubsmax))
+  ! Levels below nsubsmin are never read, so initialise: nconfigmax below
+  ! takes maxval over the whole array and would otherwise size every other
+  ! allocation from whatever happened to be in memory.
+  mm = 0
 
   !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
   !      Read the ENSEMBLE_xx files
@@ -220,7 +199,11 @@ program gcstatsod
     write (*, '(a, i4, a, i10)') "   - Level nsubs =", nsubs, ": ", mm(nsubs), " independent configurations"
   end do
 
-  nconfigmax = maxval(mm)
+  ! Only the levels actually read; mm is dimensioned from 0 but filled from
+  ! nsubsmin, and an INGC that starts above 0 (examples/example05/test_gcstat
+  ! starts at 10) left the rest undefined. The symptom was a multi-gigabyte
+  ! allocation, intermittent because it depended on the contents of memory.
+  nconfigmax = maxval(mm(nsubsmin:nsubsmax))
 
   !Allocating arrays including also m as index
   allocate (omega(0:nsubsmax, 1:nconfigmax))
@@ -232,18 +215,22 @@ program gcstatsod
 
   do nsubs = nsubsmin, nsubsmax
 
+    if (mm(nsubs) < 1) error stop 'Grand-canonical composition level has no configurations'
     do m = 1, mm(nsubs)
       read (100 + nsubs, *) auxm, omega(nsubs, m)
+      if (omega(nsubs, m) < 1) error stop 'Grand-canonical degeneracies must be positive'
     end do
     close (100 + nsubs)
 
   end do
 
-  if ((xormu == "x ") .and. ((x < real(nsubsmin)/real(npos)) .or. (x > real(nsubsmax)/real(npos)))) then
-    write (*, *) "x is out of range, given the number of substitutions considered"
-    write (*, *) "x should be between", real(nsubsmin)/real(npos), "and", real(nsubsmax)/real(npos)
-    write (*, *)
-    stop 1
+  if (npos < 1) error stop 'Grand-canonical substitution site count must be positive'
+  if (xormu == "x ") then
+    if (.not. ieee_is_finite(x) .or. x <= real(nsubsmin, real64)/npos .or. x >= real(nsubsmax, real64)/npos) then
+      write (error_unit, '(a,g0,a,g0,a)') 'Error: x must be strictly between ', real(nsubsmin, real64)/npos, &
+        ' and ', real(nsubsmax, real64)/npos, ' for the selected composition range.'
+      stop 1
+    end if
   end if
 
   !Reading ENERGIES_xx files
@@ -279,22 +266,12 @@ program gcstatsod
   data_exists = .true.
   do nsubs = nsubsmin, nsubsmax
     inquire (file=filenamedat(nsubs), exist=booldata)
-    if (booldata) then
-      open (unit=300 + nsubs, file=trim(filenamedat(nsubs)), status='old')
-      read (300 + nsubs, *) ncol
-    end if
     data_exists = (booldata .and. data_exists)
   end do
 
   if (data_exists) then
-    allocate (data(0:nsubsmax, 1:nconfigmax, 1:ncol))
     write (*, *) " > DATA files found: averaging of observables will be performed."
-    do nsubs = nsubsmin, nsubsmax
-      do m = 1, mm(nsubs)
-        read (300 + nsubs, *) data(nsubs, m, 1:ncol)
-      end do
-      close (300 + nsubs)
-    end do
+    call load_observables()
   end if
 
   !Reading SPECTRA_xx files
@@ -367,295 +344,58 @@ program gcstatsod
   !       This starts the loop over all temperature values
   !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 
-  do tt = 1, ntt  ! loop over all temperature values
+  ! A common energy shift avoids losing small energy differences when
+  ! evaluating the composition and the final Boltzmann distribution.
+  energy_origin = ene(nsubsmin, 1)
+  evsc = 0.0_real64
+  if (xormu == "x " .and. lambda /= 0.0_real64) then
+    vol = v0*(1 - x) + v1*x + bv*x*(1 - x)
+    bm = (bm0*(1 - x) + bm1*x + bb*x*(1 - x))/eva3togpa
+    do nsubs = nsubsmin, nsubsmax
+      xn = real(nsubs, real64)/npos
+      voln = v0*(1 - xn) + v1*xn + bv*xn*(1 - xn)
+      eta = (vol/voln)**(2.0_real64/3.0_real64)
+      evsc(nsubs) = (9.0_real64/8.0_real64)*vol*bm*(eta - 1.0_real64)**2
+    end do
+  end if
 
+  do tt = 1, ntt
     write (*, '(a, f10.2, a)') " > Processing T =", t(tt), " K..."
+    thermal_energy = kb*t(tt)
+    if (thermal_energy == 0.0_real64) error stop 'TEMPERATURES entry is too small to form kT'
 
-!cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-!      If x is specified, get mu
-!cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-    if (xormu == "x ") then  ! if for xormu.eq."x "
+    if (xormu == "x ") call solve_fixed_composition(thermal_energy, x, mu)
 
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-      !      Calculate omegasum
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-      omegasum = 0
+    emin = huge(emin)
+    do nsubs = nsubsmin, nsubsmax
+      enemun(nsubs, :mm(nsubs)) = ene(nsubs, :mm(nsubs)) + evsc(nsubs) - nsubs*mu
+      enemunrel(nsubs, :mm(nsubs)) = (ene(nsubs, :mm(nsubs)) - energy_origin) + evsc(nsubs) - nsubs*mu
+      emin = min(emin, minval(enemunrel(nsubs, :mm(nsubs))))
+    end do
 
-      do nsubs = nsubsmin, nsubsmax
-        do m = 1, mm(nsubs)
-          omegasum = omegasum + omega(nsubs, m)
-        end do
+    partition = 0.0_real64
+    do nsubs = nsubsmin, nsubsmax
+      do m = 1, mm(nsubs)
+        p(nsubs, m, tt) = omega(nsubs, m)*exp(-(enemunrel(nsubs, m) - emin)/thermal_energy)
+        partition = partition + p(nsubs, m, tt)
       end do
+    end do
 
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-      !      Calculate naver
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-      naver = 0.0
-      do nsubs = nsubsmin, nsubsmax
-        do m = 1, mm(nsubs)
-          naver = naver + omega(nsubs, m)*nsubs
-        end do
-      end do
-      naver = naver/omegasum
+    xeq = 0.0_real64
+    do nsubs = nsubsmin, nsubsmax
+      p(nsubs, :mm(nsubs), tt) = p(nsubs, :mm(nsubs), tt)/partition
+      xeq = xeq + (real(nsubs, real64)/npos)*sum(p(nsubs, :mm(nsubs), tt))
+    end do
 
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-      !      Calculate eneaver
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-      eneaver = 0.0
-      do nsubs = nsubsmin, nsubsmax
-        do m = 1, mm(nsubs)
-          eneaver = eneaver + omega(nsubs, m)*ene(nsubs, m)
-        end do
-      end do
-      eneaver = eneaver/omegasum
-
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-      !      Calculate epsilon
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-      epsilona = 0.0
-      epsilonb = 0.0
-      do nsubs = nsubsmin, nsubsmax
-        do m = 1, mm(nsubs)
-          epsilona = epsilona + omega(nsubs, m)*(nsubs - naver)*(ene(nsubs, m) - eneaver)
-          epsilonb = epsilonb + omega(nsubs, m)*(nsubs - naver)*(nsubs - naver)
-        end do
-      end do
-      epsilon = epsilona/epsilonb
-
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-      !      Calculate E0
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-
-      e0 = eneaver - epsilon*naver
-
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-      !      Calculate EVSC (Energy of Volume-Stress Correction)
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-
-      if (lambda == 0.0) then
-        ! write (*, *) "No Volume-Stress Correction applied."
-        do nsubs = nsubsmin, nsubsmax
-          evsc(nsubs) = 0.0
-        end do
-      else
-        ! Calculate Volume at this x
-        vol = v0*(1 - x) + v1*x + bv*x*(1 - x)
-        bm = (bm0*(1 - x) + bm1*x + bb*x*(1 - x))/eva3togpa
-        do nsubs = nsubsmin, nsubsmax
-          xn = real(nsubs)/real(npos)
-          voln = v0*(1 - xn) + v1*xn + bv*xn*(1 - xn)
-          eta = (vol/voln)**(2.0d0/3.0d0)
-          evsc(nsubs) = (9.0d0/8.0d0)*vol*bm*(eta - 1.0d0)**2
-          ! write (*, *) "Energy of Volume-Stress Correction: nsubs=", nsubs, "voln=", voln, "EVSC(nsubs)=", evsc(nsubs)
-        end do
-      end if
-
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-      !      Calculate Qn
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-      do nsubs = nsubsmin, nsubsmax
-        qn(nsubs) = 0.0
-        do m = 1, mm(nsubs)
-          qn(nsubs) = qn(nsubs) + real(omega(nsubs, m))*exp(-(ene(nsubs, m) + evsc(nsubs) - e0 - nsubs*epsilon)/(kb*t(tt)))
-        end do
-      end do
-
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-      !      Calculate polynomial coefficients Cn
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-      do nsubs = nsubsmin, nsubsmax
-        c(nsubs) = (real(nsubs)/real(npos) - x)*qn(nsubs)
-      end do
-
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-      !      Calculate q with the bisection method
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-      write (*, *) "   - Finding chemical potential (bisection method)..."
-      q = x/(1 - x)
-      mu = epsilon + kb*t(tt)*log(q)
-      ! write (*, *) "Initial chemical potential:  mu =", mu, " eV"
-
-      valpolynom = 0.0
-      do nsubs = nsubsmin, nsubsmax
-        valpolynom = valpolynom + c(nsubs)*(q**nsubs)
-      end do
-
-      valpolynomnew = valpolynom
-      do while (valpolynom*valpolynomnew > 0)
-
-        call random_number(r1)
-        call random_number(r2)
-        do while (r1 < tolq)
-          call random_number(r1)
-        end do
-        do while (r2 < tolq)
-          call random_number(r2)
-        end do
-
-        qtest = q*r1/r2
-        valpolynomnew = 0.0
-        do nsubs = nsubsmin, nsubsmax
-          valpolynomnew = valpolynomnew + c(nsubs)*(qtest**nsubs)
-        end do
-
-      end do
-
-      if (q < qtest) then
-        qa = q
-        qb = qtest
-        va = valpolynom
-        vb = valpolynomnew
-      else
-        qa = qtest
-        qb = q
-        va = valpolynomnew
-        vb = valpolynom
-      end if
-
-      do nbis = 1, nbismax
-
-        q = (qa + qb)/2
-        oldmu = mu
-        mu = epsilon + kb*t(tt)*log(q)
-        valpolynomnew = 0.0
-        do nsubs = nsubsmin, nsubsmax
-          valpolynomnew = valpolynomnew + c(nsubs)*(q**nsubs)
-        end do
-
-        if (valpolynomnew*va > 0) then
-          qa = q
-          va = valpolynomnew
-        else
-          qb = q
-          vb = valpolynomnew
-        end if
-
-        if ((abs(qa - qb) < tolq) .and. (abs(mu - oldmu) < tolmu)) then
-          ! write (*, *) "Convergence achieved:  delta(mu) = ", mu - oldmu, " eV"
-          exit
-        end if
-
-      end do
-
-      mu = epsilon + kb*t(tt)*log(q)
+    if (xormu == "x ") then
+      ! Check the composition of the actual probabilities that will be written.
+      if (.not. ieee_is_finite(xeq) .or. abs(xeq - x) > composition_tol) call composition_failure(t(tt), x, xeq)
       write (*, '(a, f12.6, a)') "   - Converged mu =", mu, " eV"
-
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-      !          Get minimum value of the grand potential to calculate enemunrel
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-
-      do nsubs = nsubsmin, nsubsmax
-        do m = 1, mm(nsubs)
-          enemun(nsubs, m) = ene(nsubs, m) + evsc(nsubs) - nsubs*mu
-        end do
-      end do
-
-      emin = enemun(nsubsmin, 1)
-      memin = 1
-      nsubsemin = nsubsmin
-      do nsubs = nsubsmin, nsubsmax
-        do m = 1, mm(nsubs)
-          if (emin > enemun(nsubs, m)) then
-            emin = enemun(nsubs, m)
-            memin = m
-            nsubsemin = nsubs
-          end if
-        end do
-      end do
-
-      do nsubs = nsubsmin, nsubsmax
-        do m = 1, mm(nsubs)
-          enemunrel(nsubs, m) = enemun(nsubs, m) - emin
-        end do
-      end do
-
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-      !          Calculate the partition function from mu
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-
-      z(tt) = 0.0
-      do nsubs = nsubsmin, nsubsmax
-        do m = 1, mm(nsubs)
-          z(tt) = z(tt) + omega(nsubs, m)*exp(-enemunrel(nsubs, m)/(kb*t(tt)))
-        end do
-      end do
-
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-      !          Calculate probabilities and x (equilibrium composition) from mu
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-
-      nx = 0
-      do nsubs = nsubsmin, nsubsmax
-        do m = 1, mm(nsubs)
-          p(nsubs, m, tt) = omega(nsubs, m)*exp(-enemunrel(nsubs, m)/(kb*t(tt)))/z(tt)
-          nx = nx + nsubs*p(nsubs, m, tt)
-        end do
-      end do
-
-      xeq = nx/npos
-      write (*, '(a, f12.6)') "   - Equilibrium composition x =", xeq
-
-    else !(xormu = 'mu')
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-      !          Get minimum value of the grand potential to calculate enemunrel
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-
-      do nsubs = nsubsmin, nsubsmax
-        do m = 1, mm(nsubs)
-          enemun(nsubs, m) = ene(nsubs, m) - nsubs*mu
-        end do
-      end do
-
-      emin = enemun(nsubsmin, 1)
-      memin = 1
-      nsubsemin = nsubsmin
-      do nsubs = nsubsmin, nsubsmax
-        do m = 1, mm(nsubs)
-          if (emin > enemun(nsubs, m)) then
-            emin = enemun(nsubs, m)
-            memin = m
-            nsubsemin = nsubs
-          end if
-        end do
-      end do
-
-      do nsubs = nsubsmin, nsubsmax
-        do m = 1, mm(nsubs)
-          enemunrel(nsubs, m) = enemun(nsubs, m) - emin
-        end do
-      end do
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-      !          Calculate the partition function from mu
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-
-      z(tt) = 0.0
-      do nsubs = nsubsmin, nsubsmax
-        do m = 1, mm(nsubs)
-          z(tt) = z(tt) + omega(nsubs, m)*exp(-enemunrel(nsubs, m)/(kb*t(tt)))
-        end do
-      end do
-
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-      !          Calculate probabilities and x (equilibrium composition) from mu
-      !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-
-      nx = 0
-      do nsubs = nsubsmin, nsubsmax
-        do m = 1, mm(nsubs)
-          p(nsubs, m, tt) = omega(nsubs, m)*exp(-enemunrel(nsubs, m)/(kb*t(tt)))/z(tt)
-          nx = nx + nsubs*p(nsubs, m, tt)
-        end do
-      end do
-
-      xeq = nx/npos
-      write (*, '(a, f12.6)') "   - Equilibrium composition x =", xeq
+    else
       x = xeq
+    end if
+    write (*, '(a, f12.6)') "   - Equilibrium composition x =", xeq
 
-    end if ! End if for xormu.eq."x "
-
-!cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-!          Writing  probabilities.txt file
-!cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
     write (20, *)
     write (20, *) "____________________________________________________________________________________________"
     write (20, *) "Temperature: T = ", t(tt), "K"
@@ -663,13 +403,18 @@ program gcstatsod
     write (20, *) "Composition: x = ", xeq
     write (20, *)
 
-    nx = 0
-    write (20, *) " n      m     omega(n,m)       E(n,m)          E-n*mu         prob(n,m,T)   prob(n,m,T)/omega    "
+    write (20, *) " n      m omega(n,m)               E(n,m)            E-n*mu         prob(n,m,T)   prob(n,m,T)/omega"
     do nsubs = nsubsmin, nsubsmax
       pn(nsubs, tt) = 0.0
       do m = 1, mm(nsubs)
         write (20, 101) nsubs, m, omega(nsubs, m), ene(nsubs, m), enemun(nsubs, m), p(nsubs, m, tt), p(nsubs, m, tt)/omega(nsubs, m)
-101     format(i3, 1x, i6, 1x, i8, 5x, 2(4x, f14.5), 2(4x, e12.6))
+! e12.6 gave six significant figures, which is not enough to average with:
+! a grand-canonical run spans every level in the nsubs range, so the row
+! count is in the tens of thousands and the truncation no longer cancels.
+! sod2cif reads these as the ensemble weights rather than recomputing them.
+! The e3 forces Fortran to keep the 'E' of a three-digit exponent, which it
+! otherwise drops, writing 5.6E-303 as an unreadable 5.6-303.
+101     format(i3, 1x, i6, 1x, i8, 5x, 2(4x, f14.5), 2(4x, es16.8e3))
         pn(nsubs, tt) = pn(nsubs, tt) + p(nsubs, m, tt)
       end do
     end do
@@ -678,7 +423,7 @@ program gcstatsod
     write (20, *) " n      Cumulative prob(n,T) "
     do nsubs = nsubsmin, nsubsmax
       write (20, 102) nsubs, pn(nsubs, tt)
-102   format(i6, 5x, f14.5)
+102   format(i6, 5x, es16.8e3)
     end do
     write (20, *) "------------------------------"
 
@@ -692,11 +437,17 @@ program gcstatsod
     do nsubs = nsubsmin, nsubsmax
       do m = 1, mm(nsubs)
         e(tt) = e(tt) + ene(nsubs, m)*p(nsubs, m, tt)
-        s(tt) = s(tt) - kb*p(nsubs, m, tt)*log(p(nsubs, m, tt)/omega(nsubs, m))
+        if (p(nsubs, m, tt) > 0.0_real64) then
+          s(tt) = s(tt) - kb*p(nsubs, m, tt)*(log(p(nsubs, m, tt)) - log(real(omega(nsubs, m), real64)))
+        end if
       end do
     end do
 
     f(tt) = e(tt) - t(tt)*s(tt)
+    if (.not. all(ieee_is_finite([e(tt), f(tt), s(tt), mu, xeq]))) then
+      write (error_unit, '(a,g0,a)') 'Error: non-finite grand-canonical result at ', t(tt), ' K.'
+      stop 1
+    end if
 
 !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 !      Calculate the average data
@@ -750,7 +501,7 @@ program gcstatsod
 
     if (data_exists) then
       write (22, 201) t(tt), avedata(1:ncol, tt)
-201   format(f10.1, 2x, 10(f10.4, 2x))
+201   format(f10.1, 2x, *(f10.4, 2x))
     end if
 
     !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
@@ -761,44 +512,93 @@ program gcstatsod
   !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
   !      Calculate the limit of full disorder
   !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-
-  !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-  !      Calculate residual momenta
-  !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-  a0 = momentaa0(nsubsmax, npos, x)
-  a1 = momentaa1(nsubsmax, npos, x)
-  a2 = momentaa2(nsubsmax, npos, x)
-  b0 = momentab0(nsubsmin, npos, x)
-  b1 = momentab1(nsubsmin, npos, x)
-  b2 = momentab2(nsubsmin, npos, x)
-
-  !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-  !      Calculate alpha and beta
-  !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-  a11 = 1.0 - b0 - a0
-  a12 = x*npos - b1 - a1
-  a21 = a12
-  a22 = (x*npos*(1.0 + x*(npos - 1))) - b2 - a2
-  bb1 = 1.0
-  bb2 = x*npos
-
-  alpha = ((bb1*a22) - (a12*bb2))/((a11*a22) - (a12*a21))
-  beta = ((a11*bb2) - (a21*bb1))/((a11*a22) - (a12*a21))
-
-  !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-  !      Calculate tau
+  !
+  !      The same polynomial as at every finite temperature, with the Boltzmann
+  !      factors set to one -- which is what T -> infinity means.  The
+  !      coefficients are then the level degeneracies alone,
+  !
+  !         sum_n (n/npos - x) * omega_tot(n) * q**n = 0,    q = exp(mu/kT)
+  !
+  !      and p(n,m) = omega(n,m) q**n / Z.  Exact for any range, and every
+  !      weight positive by construction: the coefficients change sign once, so
+  !      the polynomial has exactly one positive root.
+  !
+  !      Before 0.93 this was a linear renormalisation of the binomial,
+  !      p = (alpha + beta*n) * C(npos,n) x**n (1-x)**(npos-n), with alpha and
+  !      beta matching its zeroth and first moments over the range.  That is
+  !      exact for the full range -- where the answer is the binomial itself and
+  !      this solve returns q = x/(1-x) -- but for a truncated range it is the
+  !      linearisation of the solution above, and alpha + beta*n crosses zero:
+  !      range 12..16 at x = 0.80 gave p(16) = -0.00936, a negative probability
+  !      that still satisfied both moment conditions, which is why nothing
+  !      caught it.  src/momenta.f90 held the six moment functions and is gone.
   !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
   do nsubs = nsubsmin, nsubsmax
-    tau(nsubs) = alpha + beta*nsubs
+    qninf(nsubs) = 0.0
+    do m = 1, mm(nsubs)
+      qninf(nsubs) = qninf(nsubs) + real(omega(nsubs, m), real64)
+    end do
   end do
 
+  if (xormu == "mu") then
+
+    ! At fixed mu, q = exp(mu/kT) -> 1 as T -> infinity: the weights are the
+    ! degeneracies over the range and mu has stopped mattering.  Nothing to
+    ! solve, and the composition is whatever the degeneracies imply.
+    logqinf = 0.0
+
+  else
+
+    ! Bisection in log(q) rather than q: the function is monotone in it, the
+    ! bracket is symmetric, and a wide bracket cannot overflow because only the
+    ! sign of the polynomial matters and its largest term is factored out.
+    logqa = -60.0
+    logqb = 60.0
+    finfa = polyinf(logqa)
+    finfb = polyinf(logqb)
+    if (finfa*finfb > 0.0) then
+      write (*, *)
+      write (error_unit, '(a)') " Error: no ideal-disorder solution for this x."
+      write (error_unit, '(a, f10.6, a, i0, a, i0, a)') "        x =", x, &
+        " is not strictly inside the range nsubs = ", nsubsmin, " to ", nsubsmax, "."
+      write (error_unit, '(a)') "        As T -> infinity the mean substitution count can only"
+      write (error_unit, '(a)') "        reach the ends of the range in the limits q -> 0 and"
+      write (error_unit, '(a)') "        q -> infinity, so an x on or outside the boundary has no"
+      write (error_unit, '(a)') "        solution. Widen the range in INGC, or ask for an x inside it."
+      stop 1
+    end if
+    do nbis = 1, nbismax
+      logqinf = (logqa + logqb)/2
+      finfm = polyinf(logqinf)
+      if (finfm*finfa > 0.0) then
+        logqa = logqinf
+        finfa = finfm
+      else
+        logqb = logqinf
+      end if
+      if (abs(logqb - logqa) < tolq) exit
+    end do
+    logqinf = (logqa + logqb)/2
+    write (*, '(a, es16.8e3)') "   - Ideal-disorder q = exp(mu/kT) =", exp(logqinf)
+
+  end if
+
   !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-  !      Calculate renormalised probabilities and equilibrium concentration
+  !      Calculate probabilities and equilibrium concentration
   !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+  !      The largest q**n is factored out before the sum, so a q far from 1 --
+  !      which a strongly truncated range needs -- cannot overflow.
+  shiftinf = max(nsubsmin*logqinf, nsubsmax*logqinf)
+  zinf = 0.0
+  do nsubs = nsubsmin, nsubsmax
+    winf(nsubs) = exp(nsubs*logqinf - shiftinf)
+    zinf = zinf + qninf(nsubs)*winf(nsubs)
+  end do
+
   nx = 0.0
   do nsubs = nsubsmin, nsubsmax
     do m = 1, mm(nsubs)
-      pinf(nsubs, m) = tau(nsubs)*omega(nsubs, m)*(x**nsubs)*((1 - x)**(npos - nsubs))
+      pinf(nsubs, m) = omega(nsubs, m)*winf(nsubs)/zinf
       nx = nx + nsubs*pinf(nsubs, m)
     end do
   end do
@@ -820,11 +620,11 @@ program gcstatsod
   write (20, *) "____________________________________________________________________________________________"
   write (20, *) "Ideal disorder limit"
   write (20, *) "Composition: x = ", xeq
-  write (20, *) " n      m     omega(n,m)     E(n,m)                           prob(n,m,T)   prob(n,m,T)/omega    "
+  write (20, *) " n      m omega(n,m)               E(n,m)                         prob(n,m,T)   prob(n,m,T)/omega"
   do nsubs = nsubsmin, nsubsmax
     do m = 1, mm(nsubs)
       write (20, 103) nsubs, m, omega(nsubs, m), ene(nsubs, m), pinf(nsubs, m), pinf(nsubs, m)/omega(nsubs, m)
-103   format(i3, 1x, i6, 1x, i8, 5x, 4x, f14.5, 16x, 2(4x, e12.6))
+103   format(i3, 1x, i6, 1x, i8, 5x, 4x, f14.5, 16x, 2(4x, es16.8e3))
     end do
   end do
 
@@ -839,13 +639,23 @@ program gcstatsod
     end do
   end do
 
-  if (x == 0.0d0 .or. x == 1.0d0) then
-    sinf = 0.0d0
-  else
-    sinf = -kb*(x*log(x) + (1 - x)*log(1 - x))*npos
-  end if
+  !      From the distribution, exactly as every finite-temperature row is
+  !      computed.  The closed form -kb*(x ln x + (1-x) ln(1-x))*npos that stood
+  !      here is the entropy of the *untruncated* binomial: it cannot see a
+  !      restricted range, and for range 12..16 at x = 0.80 it read 0.689942e-3
+  !      eV/K where the distribution gives 0.000657 -- truncation removes
+  !      configurations, so it has to lower the entropy.
+  sinf = 0.0
+  do nsubs = nsubsmin, nsubsmax
+    do m = 1, mm(nsubs)
+      if (pinf(nsubs, m) > 0.0) then
+        sinf = sinf - kb*pinf(nsubs, m)*(log(pinf(nsubs, m)) - log(real(omega(nsubs, m), real64)))
+      end if
+    end do
+  end do
 
   ! Write thermodynamics.dat
+  if (.not. all(ieee_is_finite([einf, sinf]))) error stop 'Non-finite grand-canonical ideal-disorder result'
   write (21, 300) "Infinite", einf, " - ", sinf
 300 format(a10, 2x, f14.4, 8x, a3, 7x, e12.6)
 
@@ -860,7 +670,7 @@ program gcstatsod
       end do
     end do
     write (22, 301) adjustr("Infinite"), avedatainf(1:ncol)
-301 format(a10, 2x, 10(f10.4, 2x))
+301 format(a10, 2x, *(f10.4, 2x))
   end if
 
   ! Calculate avespecinf
@@ -900,5 +710,185 @@ program gcstatsod
   write (*, *) ""
   write (*, *) " > Grand-canonical analysis completed."
   write (*, *) ""
+
+contains
+
+  subroutine solve_fixed_composition(kt, target, chemical_potential)
+    real(real64), intent(in) :: kt, target
+    real(real64), intent(out) :: chemical_potential
+    real(real64) :: free_energy(nsubsmin:nsubsmax), potential(nsubsmin:nsubsmax)
+    real(real64) :: weight(nsubsmin:nsubsmax), fractions(nsubsmin:nsubsmax)
+    real(real64) :: minimum, lower, upper, actual
+    integer :: level, iteration
+
+    ! Group the Boltzmann weights by composition in energy units. Subtracting
+    ! each level's minimum keeps its internal partition sum finite at low T.
+    do level = nsubsmin, nsubsmax
+      minimum = minval(ene(level, :mm(level)))
+      free_energy(level) = (minimum - energy_origin) + evsc(level) - kt*log( &
+        sum(omega(level, :mm(level))*exp(-(ene(level, :mm(level)) - minimum)/kt)))
+      fractions(level) = real(level, real64)/npos
+    end do
+
+    ! Adjacent levels exchange stability at their free-energy differences.
+    ! Beyond the extremes of those differences, each step away from the
+    ! favoured endpoint costs at least 64 kT.
+    potential(nsubsmin+1:) = free_energy(nsubsmin+1:) - free_energy(:nsubsmax-1)
+    lower = minval(potential(nsubsmin+1:)) - 64*kt
+    upper = maxval(potential(nsubsmin+1:)) + 64*kt
+
+    do iteration = 1, nbismax
+      chemical_potential = 0.5_real64*lower + 0.5_real64*upper
+      do level = nsubsmin, nsubsmax
+        potential(level) = free_energy(level) - level*chemical_potential
+      end do
+      weight = exp(-(potential - minval(potential))/kt)
+      actual = sum(fractions*weight)/sum(weight)
+      if (.not. ieee_is_finite(actual)) exit
+      if (abs(actual - target) <= composition_tol/10) return
+      if (chemical_potential == lower .or. chemical_potential == upper) exit
+      if (actual < target) then
+        lower = chemical_potential
+      else
+        upper = chemical_potential
+      end if
+    end do
+    call composition_failure(t(tt), target, actual)
+  end subroutine solve_fixed_composition
+
+  subroutine composition_failure(temperature, target, actual)
+    real(real64), intent(in) :: temperature, target, actual
+
+    write (error_unit, '(a,g0,a,g0,a,g0)') 'Error: could not match the requested composition at ', &
+      temperature, ' K. Requested x = ', target, ', calculated x = ', actual
+    stop 1
+  end subroutine composition_failure
+
+  subroutine load_temperatures()
+    integer :: unit, ios, line_number
+    character(:), allocatable :: line
+    real(real64) :: value
+
+    write (*, *) ' > TEMPERATURES file found.'
+    open (newunit=unit, file='TEMPERATURES', status='old', action='read', iostat=ios)
+    if (ios /= 0) error stop 'Could not open TEMPERATURES'
+    ntt = 0
+    line_number = 0
+    do
+      call read_record(unit, line, ios)
+      if (ios == iostat_end) exit
+      line_number = line_number + 1
+      if (ios /= 0) error stop 'Could not read TEMPERATURES'
+      if (len(line) == 0) cycle
+      value = 0.0_real64
+      read (line, *, iostat=ios) value
+      if (ios /= 0 .or. verify(line, '+-0123456789.eEdD') /= 0 .or. &
+          .not. ieee_is_finite(value) .or. value <= 0.0_real64) then
+        write (error_unit, '(a,i0,a)') 'Error: TEMPERATURES line ', line_number, &
+          ' must contain one finite, strictly positive temperature in K.'
+        stop 1
+      end if
+      if (ntt == size(t)) then
+        write (error_unit, '(a,i0,a)') 'Error: TEMPERATURES supports at most ', size(t), ' entries.'
+        stop 1
+      end if
+      ntt = ntt + 1
+      t(ntt) = value
+    end do
+    close (unit)
+    if (ntt == 0) error stop 'TEMPERATURES contains no temperatures'
+  end subroutine load_temperatures
+
+  subroutine load_observables()
+    integer :: level, config, units(nsubsmin:nsubsmax), width, ios
+    character(:), allocatable :: path, line
+    real(real64), allocatable :: values(:)
+
+    do level = nsubsmin, nsubsmax
+      path = trim(filenamedat(level))
+      open (newunit=units(level), file=path, status='old', action='read', iostat=ios)
+      if (ios /= 0) error stop 'Could not open '//path
+      call read_record(units(level), line, ios)
+      if (ios /= 0 .or. verify(line, '+0123456789') /= 0) error stop 'Invalid column count in '//path
+      read (line, *, iostat=ios) width
+      if (ios /= 0) error stop 'Invalid column count in '//path
+      if (width < 1) error stop 'Invalid column count in '//path
+      if (level == nsubsmin) ncol = width
+      if (width /= ncol) then
+        write (error_unit, '(a,i0,a,i0)') 'Error: '//path//' declares ', width, ' columns. Expected ', ncol
+        stop 1
+      end if
+    end do
+
+    allocate (data(0:nsubsmax, 1:nconfigmax, 1:ncol), avedata(ncol, ntt), avedatainf(ncol), values(ncol+1))
+    do level = nsubsmin, nsubsmax
+      path = trim(filenamedat(level))
+      do config = 1, mm(level)
+        call read_record(units(level), line, ios)
+        if (ios /= 0) error stop 'Missing or unreadable configuration row in '//path
+        values = ieee_value(0.0_real64, ieee_quiet_nan)
+        ! Read one extra slot. Exactly ncol finite values exhaust the internal
+        ! record while leaving that slot unfilled. The read cannot cross rows.
+        read (line, *, iostat=ios) values
+        if (ios /= iostat_end .or. .not. all(ieee_is_finite(values(:ncol)))) then
+          write (error_unit, '(a,i0,a,i0,a)') 'Error: '//path//' configuration ', config, &
+            ' must contain exactly ', ncol, ' finite values.'
+          stop 1
+        end if
+        data(level, config, :) = values(:ncol)
+      end do
+      do
+        call read_record(units(level), line, ios)
+        if (ios == iostat_end) exit
+        if (ios /= 0 .or. len(line) /= 0) error stop 'Unexpected data after the configuration rows in '//path
+      end do
+      close (units(level))
+    end do
+  end subroutine load_observables
+
+  subroutine read_record(unit, line, ios)
+    integer, intent(in) :: unit
+    character(:), allocatable, intent(out) :: line
+    integer, intent(out) :: ios
+    character(256) :: chunk
+    integer :: count, comment, i
+
+    line = ''
+    do
+      read (unit, '(a)', advance='no', size=count, iostat=ios) chunk
+      line = line // chunk(:count)
+      if (ios /= 0) exit
+    end do
+    if (ios /= iostat_eor) return
+    ios = 0
+    comment = index(line, '!')
+    if (comment > 0) line = line(:comment-1)
+    do i = 1, len(line)
+      if (line(i:i) == achar(9)) line(i:i) = ' '
+    end do
+    line = trim(adjustl(line))
+  end subroutine read_record
+
+  !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+  !      The ideal-disorder polynomial, sum_n (n/npos - x) omega_tot(n) q**n,
+  !      evaluated at q = exp(logq) with its largest term factored out.
+  !
+  !      Scaled because the bisection brackets log(q) over +/-60: the value
+  !      would overflow long before the root is found, and only its sign is
+  !      used.  Dividing every term by the same positive constant cannot change
+  !      that sign.
+  !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+  real(real64) function polyinf(logq)
+    real(real64), intent(in) :: logq
+    real(real64) :: shift
+    integer :: n
+
+    shift = max(nsubsmin*logq, nsubsmax*logq)
+    polyinf = 0.0
+    do n = nsubsmin, nsubsmax
+      polyinf = polyinf + (real(n, real64)/real(npos, real64) - x)* &
+                qninf(n)*exp(n*logq - shift)
+    end do
+  end function polyinf
 
 end

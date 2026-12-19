@@ -151,22 +151,43 @@ MACE (``FILER = 0``)
 ~~~~~~~~~~~~~~~~~~~~
 
 No template, and no external calculator to run.  SOD writes
-``configuration.cif`` into each ``cYY/`` folder and ``sod_mace.sh`` evaluates
+``configuration.cif`` into each ``cYY/`` folder and ``sod_mace_run.sh`` evaluates
 those structures directly, writing ``nXX/ENERGIES`` itself.  See :doc:`mace`.
 
 Running the calculations: job_sender
 ------------------------------------
 
-After ``sod_comb.sh`` (or ``sod_gener.sh``) has generated the input files, a
-``job_sender`` script is written to the working directory.  Running it executes
-the external calculator in each ``nXX/cYY/`` folder in turn:
+For an external calculator, ``sod_comb.sh`` and ``sod_gener.sh`` write
+``job_sender`` in SODPROJECT. It runs the configurations from that generation
+request. For example, after ``sod_gener.sh -choose 1``, it runs configuration 1
+from the selected ensemble.
 
 .. code-block:: bash
 
    ./job_sender
 
+The script reports each failed configuration, continues with the remaining
+jobs and returns a nonzero status if any job fails.
+Regenerate older copies of ``job_sender`` with ``sod_gener.sh`` to capture the
+current selection.
+
 No ``job_sender`` is created for ``FILER = 0``, where there is no external
 calculator to run.
+
+For VASP, a newly generated ``job_sender`` records checksums of the level's
+``ENSEMBLE``, the configuration's ``POSCAR``, ``INCAR``, ``POTCAR`` and ``KPOINTS``,
+and the resulting ``OUTCAR``. ``sod_vasp_ener.sh`` checks the record before
+collecting the energy. When the inputs or output differ, collection fails for
+that level and preserves its previous ``ENERGIES``. On successful collection,
+verified rows carry provenance comments that ``sod_stat.sh`` checks against
+the current inputs, even when the ``OUTCAR`` has been archived.
+
+VASP outputs with no run record remain usable and are reported as unverified.
+If you switch to launching VASP externally, archive any old ``.sod-vasp-run``
+record alongside its old ``OUTCAR``. A level with no extractable energy keeps
+its existing table. Partial tables remain usable for calibration.
+A forcibly terminated runner can leave an empty ``.sod-vasp-lock`` directory.
+Confirm the calculator has stopped before removing that directory and rerunning.
 
 By default ``job_sender`` calls the bare command name for each calculator.  If
 your installation uses a different executable name or a wrapper, set the
@@ -239,7 +260,13 @@ writes the two-column ``nXX/ENERGIES`` file consumed by the analysis tools:
 
 All of them can be run from ``SODPROJECT/`` to process every level at once, or
 from a single ``nXX/`` folder to process just that level.  With MACE no
-extraction step is needed: ``sod_mace.sh`` writes ``ENERGIES`` directly.
+extraction step is needed: ``sod_mace_run.sh`` writes ``ENERGIES`` directly.
+
+The GULP final- and single-point-energy, VASP, CASTEP and Quantum ESPRESSO
+extractors write a new table once a level yields at least one energy. An empty
+extraction reports an error and preserves the previous table for that level.
+From ``SODPROJECT/``, the extractors process the other levels and finish with
+a non-zero status if any level fails.
 
 The energy file formats, and what the analysis tools do with them, are
 described in :doc:`thermodynamics`.

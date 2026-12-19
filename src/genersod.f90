@@ -30,6 +30,8 @@ program genersod
 
   integer :: i, j, l, m
   integer :: arg_count, max_generate, gen_limit
+  integer :: job_list_length, job_list_unit
+  character(:), allocatable :: job_list_path
   integer :: mode, n_chosen, gen_count, ic
   character(len=32) :: choose_label
   integer :: itest, choose_count
@@ -136,6 +138,15 @@ program genersod
   character(len=3) :: lammps_sym_cur
   integer, dimension(natmax) :: exp_sym_idx, exp_core_id, exp_shell_id, exp_mol_id
   logical, dimension(natmax) :: exp_has_shell
+
+  ! The wrappers use this file to build a job_sender from the resolved
+  ! selection, including ranked and randomly selected configurations.
+  call get_environment_variable('SOD_JOB_LIST', length=job_list_length)
+  if (job_list_length > 0) then
+    allocate(character(job_list_length) :: job_list_path)
+    call get_environment_variable('SOD_JOB_LIST', value=job_list_path)
+    open(newunit=job_list_unit, file=job_list_path, status='replace', action='write')
+  end if
 
   mode = 0
   max_generate = -1
@@ -247,7 +258,7 @@ program genersod
 !
 !
 
-  write (*, '(A)') "SOD (Site-Occupancy Disorder) version 0.92 - genersod"
+  write (*, '(A)') "SOD (Site-Occupancy Disorder) version 0.93 - genersod"
   write (*, *) "Reading INSOD, supercell.cif, and ENSEMBLE to generate calculation input files"
   write (*, *) " "
 
@@ -770,6 +781,7 @@ program genersod
         end if
       end do
       gen_count = n_chosen
+      if (allocated(gen_indices)) deallocate (gen_indices)
       allocate(gen_indices(gen_count))
       gen_indices(1:gen_count) = chosen_indices(1:gen_count)
       write (*, '(A,I0,A,I0,A)') " > Generating ", gen_count, " selected configurations of ", nic, "."
@@ -777,6 +789,7 @@ program genersod
       gen_limit = nic
       if (mode == 1) gen_limit = min(nic, max_generate)
       gen_count = gen_limit
+      if (allocated(gen_indices)) deallocate (gen_indices)
       allocate(gen_indices(gen_count))
       do ic = 1, gen_count
         gen_indices(ic) = ic
@@ -2032,6 +2045,14 @@ program genersod
 
     end select
 
+    if (allocated(job_list_path)) then
+      write (numfmt, '(a,i0,a,i0,a)') '(i', ndigits, '.', ndigits, ')'
+      do ic = 1, gen_count
+        write (numstr, numfmt) gen_indices(ic)
+        write (job_list_unit, '(a)') trim(ndir_gulp) // '/c' // trim(numstr)
+      end do
+    end if
+
     deallocate (newconf)
     deallocate (degen)
     deallocate (indconf)
@@ -2042,6 +2063,7 @@ program genersod
   end do  ! nsubs
 
   close (43)
+  if (allocated(job_list_path)) close(job_list_unit)
 
 !!!!!!!Reporting the end
   write (*, *) "Done!!!"

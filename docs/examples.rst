@@ -42,13 +42,13 @@ This is the best place to learn how SOD generates calculator-specific inputs.
 
 ``FILER0_mace`` writes a plain ``configuration.cif`` per configuration and is the
 reference workload for :doc:`mace`, since ASE reads CIF directly.  It carries a
-commented ``mace_settings.yaml``, so the whole machine-learning-potential
+commented ``mace_run_settings.yaml``, so the whole machine-learning-potential
 workflow runs with no arguments:
 
 .. code-block:: bash
 
    cd examples/example01/FILER0_mace
-   sod_mace.sh          # relaxes all 71 configurations, writes n04/ENERGIES
+   sod_mace_run.sh          # relaxes all 71 configurations, writes n04/ENERGIES
    cd n04 && sod_stat.sh
 
 The energies MACE writes are in the same format the ``sod_*_ener.sh`` collectors
@@ -71,13 +71,19 @@ Examples 02–19 cover a wide range of disorder models and statistical workflows
      - Key features
    * - 02
      - Fe/Al in magnetite
-     - Binary substitution across octahedral and tetrahedral Fe sites
+     - Binary substitution across octahedral and tetrahedral Fe sites; the one
+       example whose substituted sites span two orbits, so the average
+       structure says more than the composition.  ``cation_inversion.ipynb``
+       works ``n16`` (FeAl₂O₄) end to end: MACE energies for all 4222
+       configurations and the spinel inversion parameter against temperature
    * - 03
      - Fe/Sb in rutile
      - High degeneracy; enumeration focus (FILER=-1)
    * - 04
      - Al/Fe in LaFeO₃
-     - Grand-canonical statistics
+     - Grand-canonical statistics; MACE energies for every composition, and
+       ``mixing_enthalpy.ipynb`` for the enthalpy of mixing and the averaged
+       lattice parameter against composition
    * - 05
      - Zr/Sn in pyrochlore
      - Full composition range (nsubs=0:16); NMR spectra averaging

@@ -24,20 +24,23 @@ program combsod
   use ensemble_io,     only: write_ensemble
   implicit none
 
-  integer, parameter :: nspmax = 10, natmax = 10000, nopmax = 10000, ncellmax = 1000
+  integer, parameter :: nspmax = 10, natmax = 10000
   integer, parameter :: ntargetmax = 5, nkmax = 5
-  real(real64), parameter :: tol0 = 0.001_real64
-  real(real64), parameter :: kb = 8.61734e-5_real64
+  ! CODATA: k_B = 1.380649e-23 J/K divided by e = 1.602176634e-19 C, both
+  ! exact since the 2019 SI redefinition.  mcsod and mcstatsod have always
+  ! used this value; statsod, gcstatsod, gqssod and combsod carried
+  ! 8.61734e-5 until 0.93, which differs by 8e-7 relative.
+  real(real64), parameter :: kb = 8.617333262e-5_real64
 
-  integer :: i, j, t, ina, inb, inc, ierr
-  integer :: op1, nop1, op, nop, op1new, nop1new, opc
-  integer :: sp, nsp, cumnatsp
+  integer :: i, j, t, ierr
+  integer :: op, nop, opc
+  integer :: sp, nsp
   integer :: ntarget, sptarget(ntargetmax)
   integer :: nk(ntargetmax)
-  integer :: at0, nat0, at1, nat1, nat1r, at, nat, at1r, at1i, attmp, att, atsp, filer
+  integer :: nat0, filer
   integer :: na, nb, nc, nsubs, nsubs_min, nsubs_max, nsubs_loop, atini, atfin
   integer :: nsubs_t(ntargetmax, nkmax), npos_t(ntargetmax), atini_t(ntargetmax), atfin_t(ntargetmax)
-  integer :: npos_max, t_A, tt, offset, nsubs_tot, nsubs_max_t
+  integer :: npos_max, tt, offset, nsubs_tot, nsubs_max_t
   integer :: pos, npos
   integer(int64):: ntc, count, nic, equivcount, indcount, r
   logical :: found, foundnoind, mores
@@ -76,8 +79,6 @@ program combsod
   real(real64), dimension(:), allocatable :: elapsed_per_level
   integer, dimension(:), allocatable :: nsubs_level_list
   integer(int64), allocatable :: binom(:,:)
-  logical :: eqmatrix_only
-  character(len=64) :: arg_text
 
 ! Stage 2: recursive enumeration variables
   integer :: nsubs_prev, ncand, ncand_max, ic, jpar, jj, k, j_remove, nic_prev, idummy, npos_check
@@ -88,55 +89,16 @@ program combsod
   integer, dimension(:), allocatable :: degen_prev
 
 
-  integer, dimension(nopmax)   :: op1good
-  real(real64), dimension(nopmax, 3, 3) :: mgroup1, mgroup1new
-  real(real64), dimension(nopmax, 3)   :: vgroup1, vgroup1new
   real(real64), allocatable :: mgroup(:, :, :), vgroup(:, :)
-  integer, dimension(:, :), allocatable :: fulleqmatrix
   integer, dimension(:, :, :), allocatable :: eqmt
-  integer, dimension(natmax) :: spat0, spat1, spat1r
-  real(real64), dimension(natmax, 3) :: coords0, coords1, coords1r
-  integer, allocatable :: spat(:)
-  real(real64), allocatable :: coords(:, :), vt(:, :)
   integer, dimension(natmax)   :: as
   integer, dimension(:), allocatable:: degen
-  integer, dimension(nspmax) :: natsp0, natsp1, natsp
-  real(real64), dimension(3) :: coordstemp
+  integer, dimension(nspmax) :: natsp
   integer, dimension(:, :), allocatable:: conf, indconf
-  real(real64) :: a1, b1, c1, alpha, beta, gamma, a, b, c
-  real(real64), external :: cc
-  real(real64) :: prod, x, maxentropy, ientropy, perc
+  real(real64) :: x, maxentropy, ientropy, perc
   character(len=3), dimension(nspmax) :: symbol
   character(len=5), dimension(ntargetmax, nkmax+1) :: newsymbol
-  character(len=40) :: runtitle
   type(insod_t) :: insod
-
-! Input files
-  open (unit=12, file="SGO")
-
-! Output files written once (not per substitution level)
-
-! Arguments.  -eqmatrix-only stops after the symmetry analysis, see below.
-  eqmatrix_only = .false.
-  if (command_argument_count() >= 1) then
-    if (command_argument_count() > 1) then
-      write (*, *) "Error: combsod takes at most one argument."
-      write (*, *) "Usage: combsod [-eqmatrix-only]"
-      stop 1
-    end if
-    call get_command_argument(1, arg_text)
-    if (trim(arg_text) == '-eqmatrix-only') then
-      eqmatrix_only = .true.
-    else
-      write (*, '(2A)') " Error: unknown argument: ", trim(arg_text)
-      write (*, *) "Usage: combsod [-eqmatrix-only]"
-      stop 1
-    end if
-  end if
-
-  open (unit=26, file="EQMATRIX")
-  open (unit=31, file="supercell.cif")
-  open (unit=46, file="OPERATORS")
 
 ! Note: ENSEMBLE (unit 30) and cSGO (unit 47) are opened per level inside the loop below
 
@@ -144,15 +106,10 @@ program combsod
 ! DEFINITION OF VARIABLES:
 !
 ! op                  Index for the operators in the supercell
-! op1                 Index for the operators in the unit cell
 ! nop                 Total number of operators in the supercell
-! nop1                Total number of operators in the unit cell
 ! sp                  Index for the species
 ! nsp                 Total number of species
 ! sptarget            Number of the species to be substituted
-! at0,at1,at          Indexes for the atoms in the asymmetric unit, unit cell and supercell
-! nat0,nat1,nat       Total numbers of atoms in the asymmetric unit, unit cell and supercell
-! at1r,nat1r          Idem for the atoms in the redundant cell (with repeated positions)
 ! atini,atfin         Initial and final atom indexes of the species to be substituted
 ! pos                 Index for atomic positions of the target species
 ! npos                Number of atoms of the target species
@@ -168,30 +125,23 @@ program combsod
 ! indcount            Index for the independent configurations
 ! nic                 Total number of independent configurations in indconf (indcount=1,nic)
 ! equivcount          Running count of equivalent configurations found
-! tol0                General tolerance
 !
 
-  write (*, '(A)') "SOD (Site-Occupancy Disorder) version 0.92 - combsod"
+  write (*, '(A)') "SOD (Site-Occupancy Disorder) version 0.93 - combsod"
   call system_clock(t_start_total, clock_rate, clock_max)
 
   write (*, *) " > Reading input files..."
   write (*, *) ""
 
-  call read_sgo()
   call read_insod('INSOD', insod)
-  runtitle = insod%runtitle
-  a1 = insod%a1; b1 = insod%b1; c1 = insod%c1
-  alpha = insod%alpha; beta = insod%beta; gamma = insod%gamma
   nsp = insod%nsp
   symbol(1:nsp)  = insod%symbol
-  natsp0(1:nsp)  = insod%natsp0
   nat0           = insod%nat0
   if (nat0 > natmax) then
     write (*, '(a,i0,a,i0,a)') " Error: nat0 = ", nat0, &
       " exceeds natmax = ", natmax, ". Increase natmax in combsod.f90."
     stop 1
   end if
-  coords0(1:nat0, 1:3) = insod%coords0
   na = insod%na; nb = insod%nb; nc = insod%nc
   ntarget        = insod%ntarget
   sptarget(1:ntarget) = insod%sptarget(1:ntarget)
@@ -213,25 +163,8 @@ program combsod
   newsymbol      = insod%newsymbol
   filer          = insod%filer
 
-  call build_supercell()
-
-  call write_supercell_cif()
-  call build_symmetry()
+  call load_symmetry()
   call setup_targets()
-
-! -eqmatrix-only: supercell.cif, EQMATRIX and OPERATORS are all written by the
-! two calls above, and everything past this point is the enumeration, which is
-! what becomes infeasible on a large supercell.  randomsod -sym on and the CPME
-! Hamiltonian need only the symmetry data, so stop here and report success
-! rather than letting the run die in the allocator having already produced it.
-! setup_targets runs first so an INSOD whose nsubs exceeds the available sites
-! is still rejected here rather than much later inside randomsod.
-  if (eqmatrix_only) then
-    write (*, '(a)') " > -eqmatrix-only: supercell.cif, EQMATRIX and OPERATORS written."
-    write (*, '(a)') " > Skipping configuration enumeration."
-    write (*, *)
-    stop
-  end if
 
 !ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 !         Loop over substitution levels
@@ -2222,332 +2155,125 @@ contains
     s = adjustl(s)
   end function npad
 
-  ! ---------------------------------------------------------------------------
-  ! Read unit-cell symmetry operators from SGO file (unit 12).
-  ! ---------------------------------------------------------------------------
-  subroutine read_sgo()
-    read (12, *)
-    read (12, *) op1
-    do while (op1 > 0)
-      do i = 1, 3
-        read (12, *) (mgroup1(op1, i, j), j=1, 3), vgroup1(op1, i)
-      end do
-      nop1 = op1
-      read (12, *) op1
-    end do
-  end subroutine read_sgo
+  ! Load the operator permutations prepared by symsod. The CIF supplies
+  ! parent-species populations for composition summaries.
+  subroutine load_symmetry()
+    integer :: unit_eq, unit_cif, unit_ops, ios, block_nop, block_npos, atom_count, file_nop
+    integer :: target, oper, site, species
+    character(len=256) :: row, label, atom_symbol
 
-  ! ---------------------------------------------------------------------------
-  ! Build the supercell: spat0 array, redundant UC, dedup UC, filter symmetry
-  ! operators for non-cubic expansion, translation vectors, supercell coords.
-  ! ---------------------------------------------------------------------------
-  subroutine build_supercell()
-    write (*, *) ""
-    write (*, *) "Generating the supercell..."
-    write (*, *) ""
-
-    do at0 = 1, natsp0(1)
-      spat0(at0) = 1
-      cumnatsp = natsp0(1)
-    end do
-    do sp = 2, nsp
-      do at0 = cumnatsp + 1, cumnatsp + natsp0(sp)
-        spat0(at0) = sp
-      end do
-      cumnatsp = cumnatsp + natsp0(sp)
-    end do
-
-    at1r = 0
-    do at0 = 1, nat0
-      do op1 = 1, nop1
-        at1r = at1r + 1
-        coords1r(at1r, 1:3) = matmul(mgroup1(op1, 1:3, 1:3), coords0(at0, 1:3)) + vgroup1(op1, 1:3)
-        coords1r(at1r, 1) = cc(coords1r(at1r, 1))
-        coords1r(at1r, 2) = cc(coords1r(at1r, 2))
-        coords1r(at1r, 3) = cc(coords1r(at1r, 3))
-        spat1r(at1r) = spat0(at0)
-      end do
-    end do
-    nat1r = at1r
-
-    coords1(1, :) = coords1r(1, :)
-    at1r = 1
-    at1 = 1
-    coords1(1, :) = coords1r(1, :)
-    spat1(1) = spat1r(1)
-    do at1r = 2, nat1r
-      found = .false.
-      do at1i = 1, at1
-        prod = dot_product(coords1r(at1r, :) - coords1(at1i, :), &
-                           coords1r(at1r, :) - coords1(at1i, :))
-        if (prod <= tol0) found = .true.
-      end do
-      if (.not. found) then
-        at1 = at1 + 1
-        coords1(at1, :) = coords1r(at1r, :)
-        spat1(at1) = spat1r(at1r)
-      end if
-    end do
-    nat1 = at1
-
-    do sp = 1, nsp
-      natsp1(sp) = 0
-    end do
-    do at1 = 1, nat1
-      natsp1(spat1(at1)) = natsp1(spat1(at1)) + 1
-    end do
-    natsp(:) = na*nb*nc*natsp1(:)
-
-    allocate (vt(na*nb*nc, 3))
-    t = 0
-    do ina = 0, na - 1
-      do inb = 0, nb - 1
-        do inc = 0, nc - 1
-          t = t + 1
-          vt(t, 1) = real(ina)/real(na)
-          vt(t, 2) = real(inb)/real(nb)
-          vt(t, 3) = real(inc)/real(nc)
-        end do
-      end do
-    end do
-
-    do op1 = 1, nop1
-      op1good(op1) = 1
-    end do
-
-    if (.not. (na == nb .and. na == nc)) then
-      if (na == nb) then
-        do op1 = 1, nop1
-          do i = 1, 3
-            if ((mgroup1(op1, 1, 3) /= 0) .or. (mgroup1(op1, 3, 1) /= 0) .or. &
-                (mgroup1(op1, 2, 3) /= 0) .or. (mgroup1(op1, 3, 2) /= 0)) then
-              op1good(op1) = 0
-            end if
-          end do
-        end do
-      else
-        if (na == nc) then
-          do op1 = 1, nop1
-            do i = 1, 3
-              if ((mgroup1(op1, 1, 2) /= 0) .or. (mgroup1(op1, 2, 1) /= 0) .or. &
-                  (mgroup1(op1, 3, 2) /= 0) .or. (mgroup1(op1, 2, 3) /= 0)) then
-                op1good(op1) = 0
-              end if
-            end do
-          end do
-        end if
-        if (nb == nc) then
-          do op1 = 1, nop1
-            do i = 1, 3
-              if ((mgroup1(op1, 2, 1) /= 0) .or. (mgroup1(op1, 1, 2) /= 0) .or. &
-                  (mgroup1(op1, 3, 1) /= 0) .or. (mgroup1(op1, 1, 3) /= 0)) then
-                op1good(op1) = 0
-              end if
-            end do
-          end do
-        end if
-        if ((nb /= nc) .and. (na /= nc)) then
-          do op1 = 1, nop1
-            do i = 1, 3
-              if ((mgroup1(op1, 2, 1) /= 0) .or. (mgroup1(op1, 1, 2) /= 0) .or. &
-                  (mgroup1(op1, 3, 1) /= 0) .or. (mgroup1(op1, 1, 3) /= 0) .or. &
-                  (mgroup1(op1, 3, 2) /= 0) .or. (mgroup1(op1, 2, 3) /= 0)) then
-                op1good(op1) = 0
-              end if
-            end do
-          end do
-        end if
-      end if
+    open(newunit=unit_cif, file='supercell.cif', status='old', action='read', iostat=ios)
+    if (ios /= 0) then
+      write(*, '(a)') 'Error: supercell.cif is missing; run sod_sym.sh first.'
+      stop 1
     end if
-
-    op1new = 0
-    do op1 = 1, nop1
-      if (op1good(op1) == 1) then
-        op1new = op1new + 1
-        mgroup1new(op1new, :, :) = mgroup1(op1, :, :)
-        vgroup1new(op1new, :) = vgroup1(op1, :)
-      end if
+    natsp = 0
+    do
+      read(unit_cif, '(a)', iostat=ios) row
+      if (ios /= 0) exit
+      if (trim(adjustl(row)) == '_atom_site_fract_z') exit
     end do
-    nop1new = op1new
-
-    nop1 = nop1new
-    do op1 = 1, nop1
-      mgroup1(op1, :, :) = mgroup1new(op1, :, :)
-      vgroup1(op1, :) = vgroup1new(op1, :)
-    end do
-
-    a = na*a1
-    b = nb*b1
-    c = nc*c1
-
-    nat = nat1 * na * nb * nc
-    allocate (coords(nat, 3))
-    allocate (spat(nat))
-    at = 0
-    do at1 = 1, nat1
-      do t = 1, na*nb*nc
-        at = at + 1
-        coords(at, 1) = vt(t, 1) + coords1(at1, 1)/na
-        coords(at, 2) = vt(t, 2) + coords1(at1, 2)/nb
-        coords(at, 3) = vt(t, 3) + coords1(at1, 3)/nc
-        spat(at) = spat1(at1)
+    if (ios /= 0) then
+      write(*, '(a)') 'Error: supercell.cif has no atom-site list.'
+      stop 1
+    end if
+    atom_count = 0
+    do
+      read(unit_cif, '(a)', iostat=ios) row
+      if (ios /= 0 .or. len_trim(row) == 0) exit
+      read(row, *, iostat=ios) label, atom_symbol
+      if (ios /= 0) exit
+      do species = 1, nsp
+        if (trim(atom_symbol) == trim(symbol(species))) exit
       end do
-    end do
-  end subroutine build_supercell
-
-  ! ---------------------------------------------------------------------------
-  ! Write supercell.cif with P1 symmetry to unit 31.
-  ! ---------------------------------------------------------------------------
-  subroutine write_supercell_cif()
-    write (31, '(a)') "data_supercell"
-    write (31, '(a)') " "
-    write (31, '(a, f12.6)') "_cell_length_a     ", a
-    write (31, '(a, f12.6)') "_cell_length_b     ", b
-    write (31, '(a, f12.6)') "_cell_length_c     ", c
-    write (31, '(a, f12.6)') "_cell_angle_alpha  ", alpha
-    write (31, '(a, f12.6)') "_cell_angle_beta   ", beta
-    write (31, '(a, f12.6)') "_cell_angle_gamma  ", gamma
-    write (31, '(a)') " "
-    write (31, '(a)') "_symmetry_space_group_name_H-M  'P 1'"
-    write (31, '(a)') "_symmetry_Int_Tables_number      1"
-    write (31, '(a)') " "
-    write (31, '(a)') "loop_"
-    write (31, '(a)') "_symmetry_equiv_pos_as_xyz"
-    write (31, '(a)') "'x, y, z'"
-    write (31, '(a)') " "
-    write (31, '(a)') "loop_"
-    write (31, '(a)') "_atom_site_label"
-    write (31, '(a)') "_atom_site_type_symbol"
-    write (31, '(a)') "_atom_site_fract_x"
-    write (31, '(a)') "_atom_site_fract_y"
-    write (31, '(a)') "_atom_site_fract_z"
-    atsp = 0
-    do at = 1, nat
-      if (at == 1) then
-        atsp = 0
-      else if (spat(at) /= spat(at - 1)) then
-        atsp = 0
+      if (species > nsp) then
+        write(*, '(2a)') 'Error: unexpected species in supercell.cif: ', trim(atom_symbol)
+        stop 1
       end if
-      atsp = atsp + 1
-      write (31, '(a, i0, 2x, a, 3(2x, f11.7))') trim(symbol(spat(at))), atsp, &
-            trim(symbol(spat(at))), coords(at, 1), coords(at, 2), coords(at, 3)
+      natsp(species) = natsp(species) + 1
+      atom_count = atom_count + 1
     end do
-  end subroutine write_supercell_cif
-
-  ! ---------------------------------------------------------------------------
-  ! Compute supercell symmetry operators (→ OPERATORS unit 46), build the
-  ! full equivalence matrix, derive per-target eqmt (→ EQMATRIX unit 26),
-  ! and set atini_t/atfin_t/npos_t/atini/atfin/npos for all target species.
-  ! ---------------------------------------------------------------------------
-  subroutine build_symmetry()
-    nop = nop1 * na * nb * nc
-    allocate (mgroup(nop, 3, 3))
-    allocate (vgroup(nop, 3))
-    op = 0
-    do op1 = 1, nop1
-      do t = 1, na*nb*nc
-        op = op + 1
-        mgroup(op, :, :) = mgroup1(op1, :, :)
-        vgroup(op, 1) = vgroup1(op1, 1)/na + vt(t, 1)
-        vgroup(op, 2) = vgroup1(op1, 2)/nb + vt(t, 2)
-        vgroup(op, 3) = vgroup1(op1, 3)/nc + vt(t, 3)
-      end do
-    end do
-
-    allocate (fulleqmatrix(1:nop, 1:nat), stat=ierr)
-    if (ierr /= 0) then
-      write (*, *) "Error: problem too large for SOD - insufficient memory (fulleqmatrix)"
+    close(unit_cif)
+    if (atom_count == 0) then
+      write(*, '(a)') 'Error: supercell.cif contains no atom sites.'
       stop 1
     end if
 
-    write (46, *) nop
-    do op = 1, nop
-      write (46, *) "Operator number ", op
-      do i = 1, 3
-        write (46, *) mgroup(op, i, 1:3), vgroup(op, i)
-      end do
+    do target = 1, ntarget
+      atini_t(target) = 1 + sum(natsp(1:sptarget(target)-1))
+      npos_t(target) = natsp(sptarget(target))
+      atfin_t(target) = atini_t(target) + npos_t(target) - 1
     end do
-
-    write (*, *) " > Composition of the parent supercell:"
-    do sp = 1, nsp
-      write (*, '(a, a, i10)') "    - ", symbol(sp), natsp(sp)
-    end do
-    write (*, *) ""
-    write (*, '(a, i10)') " > Number of symmetry operators in the supercell: ", nop
-    write (*, *) ""
-
-    coordstemp(:) = matmul(mgroup(1, :, :), coords(1, :)) + vgroup(1, :)
-
-    do op = 1, nop
-      do at = 1, nat
-        coordstemp(:) = matmul(mgroup(op, :, :), coords(at, :)) + vgroup(op, :)
-        coordstemp(1) = cc(coordstemp(1))
-        coordstemp(2) = cc(coordstemp(2))
-        coordstemp(3) = cc(coordstemp(3))
-        found = .false.
-        attmp = 0
-        do while ((.not. found) .and. (attmp < nat))
-          attmp = attmp + 1
-          if ((abs(coordstemp(1) - coords(attmp, 1)) < tol0) .and. &
-              (abs(coordstemp(2) - coords(attmp, 2)) < tol0) .and. &
-              (abs(coordstemp(3) - coords(attmp, 3)) < tol0)) &
-            found = .true.
-        end do
-        if ((attmp == nat) .and. (.not. found)) then
-          write (*, *) "Error!!! Operator", &
-            op, "applied on atom", at, "does not produce another atom in the list!!!"
-          attmp = 0
-        end if
-        fulleqmatrix(op, at) = attmp
-      end do
-    end do
-
-    do t_A = 1, ntarget
-      atini_t(t_A) = 1
-      do sp = 1, sptarget(t_A) - 1
-        atini_t(t_A) = atini_t(t_A) + natsp(sp)
-      end do
-      atfin_t(t_A) = atini_t(t_A) + natsp(sptarget(t_A)) - 1
-      npos_t(t_A) = natsp(sptarget(t_A))
-    end do
-
     atini = atini_t(1)
     atfin = atfin_t(1)
-    npos  = npos_t(1)
-
+    npos = npos_t(1)
     npos_max = maxval(npos_t(1:ntarget))
-    allocate (eqmt(1:ntarget, 1:npos_max, 1:nop), stat=ierr)
-    if (ierr /= 0) then
-      write (*, *) "Error: problem too large for SOD - insufficient memory (eqmt)"
+
+    open(newunit=unit_eq, file='EQMATRIX', status='old', action='read', iostat=ios)
+    if (ios /= 0) then
+      write(*, '(a)') 'Error: EQMATRIX is missing; run sod_sym.sh first.'
       stop 1
     end if
-    do t = 1, ntarget
-      do op = 1, nop
-        att = 0
-        do at = atini_t(t), atfin_t(t)
-          att = att + 1
-          eqmt(t, att, op) = fulleqmatrix(op, at) - atini_t(t) + 1
-        end do
+    do target = 1, ntarget
+      read(unit_eq, *, iostat=ios) block_nop, block_npos
+      if (ios /= 0) exit
+      if (block_npos /= npos_t(target) .or. block_nop < 1) exit
+      if (target == 1) then
+        nop = block_nop
+        allocate(eqmt(ntarget, npos_max, nop), stat=ierr)
+        if (ierr /= 0) then
+          write(*, '(a)') 'Error: insufficient memory for EQMATRIX.'
+          stop 1
+        end if
+      else if (block_nop /= nop) then
+        exit
+      end if
+      do oper = 1, nop
+        read(unit_eq, *, iostat=ios) (eqmt(target, site, oper), site=1, npos_t(target))
+        if (ios /= 0) exit
+        if (any(eqmt(target, 1:npos_t(target), oper) < 1) .or. &
+            any(eqmt(target, 1:npos_t(target), oper) > npos_t(target))) exit
       end do
-      write (26, *) nop, npos_t(t)
-      do op = 1, nop
-        write (26, *) (eqmt(t, pos, op), pos=1, npos_t(t))
-      end do
+      if (ios /= 0 .or. oper <= nop) exit
     end do
+    close(unit_eq)
+    if (ios /= 0 .or. target <= ntarget) then
+      write(*, '(a)') 'Error: EQMATRIX does not match INSOD/supercell.cif; rerun sod_sym.sh.'
+      stop 1
+    end if
+    open(newunit=unit_ops, file='OPERATORS', status='old', action='read', iostat=ios)
+    if (ios /= 0) then
+      write(*, '(a)') 'Error: OPERATORS is missing; run sod_sym.sh first.'
+      stop 1
+    end if
+    read(unit_ops, *, iostat=ios) file_nop
+    if (ios /= 0) then
+      write(*, '(a)') 'Error: invalid OPERATORS header; rerun sod_sym.sh.'
+      stop 1
+    end if
+    if (file_nop /= nop) then
+      write(*, '(a)') 'Error: OPERATORS and EQMATRIX disagree; rerun sod_sym.sh.'
+      stop 1
+    end if
+    allocate(mgroup(nop, 3, 3), vgroup(nop, 3))
+    do oper = 1, nop
+      read(unit_ops, '(a)', iostat=ios) row
+      if (ios /= 0) exit
+      do site = 1, 3
+        read(unit_ops, *, iostat=ios) mgroup(oper, site, 1:3), vgroup(oper, site)
+        if (ios /= 0) exit
+      end do
+      if (ios /= 0) exit
+    end do
+    close(unit_ops)
+    if (ios /= 0) then
+      write(*, '(a)') 'Error: incomplete OPERATORS; rerun sod_sym.sh.'
+      stop 1
+    end if
+    write(*, '(a,i0)') ' > Loaded symmetry operators: ', nop
+  end subroutine load_symmetry
 
-    deallocate (fulleqmatrix)
-    flush (26)
-    flush (31)
-    flush (46)
-    close (26)
-    close (31)
-    close (46)
-  end subroutine build_symmetry
-
-  ! ---------------------------------------------------------------------------
-  ! Validate substitution counts against available sites and choose
-  ! enumeration direction (upward/downward) for binary single-target runs.
-  ! ---------------------------------------------------------------------------
+  ! Validate substitution counts and choose enumeration direction.
   subroutine setup_targets()
     if (ntarget == 1 .and. nk(1) >= 2) then
       if (sum(nsubs_t(1, 1:nk(1))) > npos_t(1)) then

@@ -1,0 +1,102 @@
+# Packaging for pysod, the Python layer of SOD.
+#
+# The compiled programs are built with make and are not packaged here; pip
+# cannot express a dependency on them. The documented order is always:
+#
+#     make && sudo make install                 # programs and wrappers
+#     $SOD_PYTHON -m pip install ".[mace]"      # this layer, optional
+#
+# in that order, because `pip install pysod` alone gives a library that can
+# read and write SOD's files but cannot enumerate or sample anything.
+# `pysod.run` says so when it cannot find the binaries.
+#
+# Use `$SOD_PYTHON -m pip`, never a bare `pip`: installing into a different
+# interpreter from the one the wrappers use is the likeliest way to end up
+# with a package that is present and never found.
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pysod"
+# Tracks SOD's own version rather than carrying one of its own: this layer is
+# part of SOD, not a separate project that happens to ship with it. release.sh
+# bumps it here with everything else, and bin/sod_check_docs.sh fails if it
+# ever disagrees with README.md.
+version = "0.93"
+description = "The Python layer of SOD: project setup, calculator output, machine-learning potentials"
+readme = "pysod/README.md"
+requires-python = ">=3.9"
+license = { text = "GPL-3.0-or-later" }
+authors = [{ name = "Ricardo Grau-Crespo" }]
+keywords = ["crystallography", "site-occupancy disorder", "solid solutions",
+            "supercell", "machine-learning potentials", "MACE"]
+classifiers = [
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Chemistry",
+    "Topic :: Scientific/Engineering :: Physics",
+    "Programming Language :: Python :: 3",
+]
+
+# Deliberately empty. The base layer is stdlib-only, which is a property worth
+# keeping rather than an accident: sod_cif2sod.sh, sod_sod2cif.sh,
+# sod_atomdata2peaks.sh and pysod.run all work with nothing installed, and a
+# dependency added here would silently end that.
+dependencies = []
+
+[project.optional-dependencies]
+ce = ["numpy>=1.24"]
+
+# The tier that needs a model but not a GPU runtime: descriptors, selection,
+# fine-tuning, per-atom property learning. Lower bounds rather than pins --
+# pysod/README.md records the exact stack these were validated against, and a
+# pin here would fight with it rather than reinforce it.
+mace = [
+    "numpy>=1.24",
+    "ase>=3.22",
+    "torch>=2.0",
+    "mace-torch>=0.3.10",
+]
+
+# Batched evaluation and relaxation through NVIDIA ALCHEMI, which is what
+# sod_mace_run.sh uses. Pinned exactly, and not out of caution: mace/backend.py
+# calls private APIs of this release on purpose, and check_private_api()
+# verifies every one of them before a run starts. See pysod/README.md.
+alchemi = [
+    "pysod[mace]",
+    "nvalchemi-toolkit==0.2.0",
+]
+
+# pysod.plot, and nothing else. Kept out of [mace] because a figure and a
+# machine-learning potential have nothing to do with each other, and out of the
+# base install because the rest of the package does not import it.
+plots = [
+    "matplotlib>=3.5",                     # average_structure: layers, pie slices
+    "plotly>=5.0",                         # average_structure_3d: rotatable
+]
+
+all = ["pysod[alchemi]", "pysod[plots]"]
+
+[project.urls]
+Homepage = "https://github.com/rgraucrespo/sod"
+Documentation = "https://sod.readthedocs.io"
+
+# No [project.scripts]. The interface to SOD is bin/sod_*.sh, for the Python
+# tools exactly as for the compiled ones: the wrappers hold the
+# working-directory logic, resolve the interpreter from $SOD_PYTHON and probe
+# for the stack a tool actually needs, so a missing dependency is an
+# actionable message rather than a traceback. A console_script installed here
+# would be a second entry point that skips all of that.
+
+[tool.setuptools.packages.find]
+# Found rather than listed: a subpackage added later is packaged without
+# anyone remembering to add it here, which is the failure the Makefile's
+# hand-written list warns about.
+include = ["pysod*"]
+
+[tool.setuptools.package-data]
+# Nothing. The sgo/ operator library sits beside the package rather than
+# inside it, and is installed by `make install` into PREFIX/lib/sod/sgo;
+# pysod.symmetry.library_dir looks in both places.
+"*" = []

@@ -1,6 +1,8 @@
-1  -1137.12492491
-2  -1136.97736185
-3  -1136.93459079
-4  -1136.95713148
-5  -1136.91448317
-6  -1137.05175862
+# MACE medium-0b2, cuEq, float32, variable-cell relaxation (fixed batching, fmax 0.05 eV/A, max 200 steps, 0.0 GPa), internal energy E
+# resume: {"fmax": 0.05, "format": "cif", "maxsteps": 200, "mode": "variable-cell", "model": "medium-0b2", "pressure": 0.0, "structure": "configuration.cif", "version": 1}
+1  -310.2813110352
+2  -310.3310546875
+3  -310.6713256836
+4  -310.6708984375
+5  -310.9732055664
+6  -310.2228698730

@@ -20,7 +20,11 @@
 
 program gqssod
   use iso_fortran_env, only: real64
+  use config_sampling, only: load_eqmatrix
   use ensemble_io,     only: read_energies_file
+  use spin_observables, only: warren_cowley, wc_scale
+  use cluster_geometry, only: read_cluster_cif, read_cluster_cutoffs
+  use cluster_geometry, only: distance_matrix, canonical_instances, spin_correlation
   implicit none
 
   integer, parameter :: max_k_param = 6, natmax = 10000, max_clusters_param = 20000
@@ -84,9 +88,13 @@ program gqssod
   real(real64), allocatable :: temps(:)
   real(real64), allocatable :: ene(:)
   real(real64), allocatable :: avg_target(:)
-  real(real64), parameter :: kb = 8.61734e-5_real64
+  ! CODATA: k_B = 1.380649e-23 J/K divided by e = 1.602176634e-19 C, both
+  ! exact since the 2019 SI redefinition.  mcsod and mcstatsod have always
+  ! used this value; statsod, gcstatsod, gqssod and combsod carried
+  ! 8.61734e-5 until 0.93, which differs by 8e-7 relative.
+  real(real64), parameter :: kb = 8.617333262e-5_real64
 
-  write (*, '(A)') "SOD (Site-Occupancy Disorder) version 0.92 - gqssod"
+  write (*, '(A)') "SOD (Site-Occupancy Disorder) version 0.93 - gqssod"
 
   call read_insqs()
   call read_eqmatrix()
@@ -146,26 +154,7 @@ contains
       stop 1
     end if
 
-    read (iu, *)
-    read (iu, *) max_order
-    if (max_order < 2 .or. max_order > max_k_param) then
-      write (*, '(a,i0,a,i0)') " Error: MaxOrder must be 2..", max_k_param, &
-        ", got ", max_order
-      stop 1
-    end if
-
-    read (iu, *)
-    read (iu, *)
-    read (iu, *) (cutoff_r(k), k = 2, max_order)
-
-    read (iu, *)
-    read (iu, *)
-    weight_k(1) = 0.0_real64
-    read (iu, *) (weight_k(k), k = 2, max_order)
-
-    read (iu, *)
-    read (iu, *)
-    read (iu, *) omega, eps_tol
+    call read_cluster_cutoffs(iu, max_order, cutoff_r, weight_k, omega, eps_tol)
 
     close (iu)
 
@@ -240,20 +229,9 @@ contains
   ! ================================================================
   subroutine read_eqmatrix()
     implicit none
-    integer :: iu, ios, iop, j
-    iu = 21
-    open (unit=iu, file="EQMATRIX", status='old', IOSTAT=ios)
-    if (ios /= 0) then
-      write (*, *) "Error: EQMATRIX not found. Run combsod first."
-      stop 1
-    end if
-
-    read (iu, *) nop, npos
-    allocate (eqmt(npos, nop))
-    do iop = 1, nop
-      read (iu, *) (eqmt(j, iop), j = 1, npos)
-    end do
-    close (iu)
+    integer, allocatable :: rows(:,:)
+    call load_eqmatrix('EQMATRIX', rows, nop, npos)
+    eqmt = transpose(rows)
 
     write (*, '(a,i0,a,i0,a)') " > EQMATRIX: ", nop, " operators, ", npos, " sites"
     write (*, *)
@@ -264,61 +242,11 @@ contains
   ! ================================================================
   subroutine read_supercell_cif()
     implicit none
-    integer :: iu, ios, iat, itarg, all_nat
-    character(len=256) :: line
-    character(len=20) :: label, typesym
-    real(real64) :: fx, fy, fz
+    integer :: iat, itarg
     character(len=10) :: all_sym(natmax)
     real(real64) :: all_frac(natmax, 3)
-    logical :: in_atoms
+    call read_cluster_cif(sc_a, sc_b, sc_c, sc_alpha, sc_beta, sc_gamma, all_sym, all_frac, nat_total)
 
-    iu = 22
-    open (unit=iu, file="supercell.cif", status='old', IOSTAT=ios)
-    if (ios /= 0) then
-      write (*, *) "Error: supercell.cif not found. Run combsod first."
-      stop 1
-    end if
-
-    sc_a = 0; sc_b = 0; sc_c = 0
-    sc_alpha = 90; sc_beta = 90; sc_gamma = 90
-    all_nat = 0
-    in_atoms = .false.
-
-    do
-      read (iu, '(A)', IOSTAT=ios) line
-      if (ios /= 0) exit
-      line = adjustl(line)
-
-      if (.not. in_atoms) then
-        if (line(1:14) == '_cell_length_a') then
-          read (line(15:), *) sc_a
-        else if (line(1:14) == '_cell_length_b') then
-          read (line(15:), *) sc_b
-        else if (line(1:14) == '_cell_length_c') then
-          read (line(15:), *) sc_c
-        else if (line(1:17) == '_cell_angle_alpha') then
-          read (line(18:), *) sc_alpha
-        else if (line(1:16) == '_cell_angle_beta') then
-          read (line(17:), *) sc_beta
-        else if (line(1:17) == '_cell_angle_gamma') then
-          read (line(18:), *) sc_gamma
-        else if (line(1:18) == '_atom_site_fract_z') then
-          in_atoms = .true.
-        end if
-      else
-        if (len_trim(line) == 0) exit
-        read (line, *, IOSTAT=ios) label, typesym, fx, fy, fz
-        if (ios /= 0) exit
-        all_nat = all_nat + 1
-        all_sym(all_nat) = adjustl(typesym)
-        all_frac(all_nat, 1) = fx
-        all_frac(all_nat, 2) = fy
-        all_frac(all_nat, 3) = fz
-      end if
-    end do
-    close (iu)
-
-    nat_total = all_nat
     atini = 0
     itarg = 0
     do iat = 1, nat_total
@@ -357,22 +285,7 @@ contains
   ! ================================================================
   subroutine compute_distances()
     implicit none
-    integer :: ia, ja
-    real(real64) :: df(3), dr(3), dd
-
-    allocate (distmat(npos, npos))
-    distmat = 0.0_real64
-
-    do ia = 1, npos
-      do ja = ia + 1, npos
-        df(:) = tcoords(ia, :) - tcoords(ja, :)
-        df(:) = df(:) - nint(df(:))
-        dr = matmul(cellvec, df)
-        dd = sqrt(sum(dr**2))
-        distmat(ia, ja) = dd
-        distmat(ja, ia) = dd
-      end do
-    end do
+    call distance_matrix(cellvec, tcoords, distmat)
 
     write (*, '(a,f8.4,a)') " > Distances: min = ", &
       minval(distmat, mask = (distmat > 0.0_real64)), " A"
@@ -385,10 +298,10 @@ contains
   ! ================================================================
   subroutine generate_clusters()
     implicit none
-    integer :: kk, iop, ia, ja, jc, k
-    integer :: tuple_k(max_k_param), trans_k(max_k_param)
+    integer :: kk, ia, ja, jc
+    integer :: tuple_k(max_k_param)
     real(real64) :: max_pd
-    logical :: more_sub, is_canonical, is_dup
+    logical :: more_sub
     integer, allocatable :: temp_inst(:,:)
     integer :: n_temp
     integer :: n_per_order(max_k_param)
@@ -429,41 +342,8 @@ contains
           cycle
         end if
 
-        ! Canonical check: is this the lex-smallest tuple in its orbit?
-        is_canonical = .true.
-        do iop = 1, nop
-          do ia = 1, kk
-            trans_k(ia) = eqmt(tuple_k(ia), iop)
-          end do
-          call isort(trans_k, kk)
-          if (ilex_lt(trans_k, tuple_k, kk)) then
-            is_canonical = .false.
-            exit
-          end if
-        end do
-
-        if (is_canonical) then
-          ! Generate the full orbit: all distinct transforms under symmetry.
-          n_temp = 0
-          do iop = 1, nop
-            do ia = 1, kk
-              trans_k(ia) = eqmt(tuple_k(ia), iop)
-            end do
-            call isort(trans_k, kk)
-
-            is_dup = .false.
-            do jc = 1, n_temp
-              if (all(temp_inst(1:kk, jc) == trans_k(1:kk))) then
-                is_dup = .true.
-                exit
-              end if
-            end do
-            if (.not. is_dup) then
-              n_temp = n_temp + 1
-              temp_inst(1:kk, n_temp) = trans_k(1:kk)
-            end if
-          end do
-
+        call canonical_instances(tuple_k(:kk), eqmt, temp_inst, n_temp)
+        if (n_temp > 0) then
           ! Store cluster type
           n_clusters = n_clusters + 1
           if (n_clusters > max_clusters_param) then
@@ -678,9 +558,8 @@ contains
   ! ================================================================
   subroutine compute_configuration_correlations()
     implicit none
-    integer :: ic, jc, js, ia2, local_idx
+    integer :: ic, jc, js, local_idx
     integer :: sigma(npos)
-    real(real64) :: prod_val, corr_val
 
     do ic = 1, nic
       sigma = 1
@@ -695,15 +574,7 @@ contains
       end do
 
       do jc = 1, n_clusters
-        corr_val = 0.0_real64
-        do js = 1, clusters(jc)%n_inst
-          prod_val = 1.0_real64
-          do ia2 = 1, clusters(jc)%order
-            prod_val = prod_val * sigma(clusters(jc)%inst(ia2, js))
-          end do
-          corr_val = corr_val + prod_val
-        end do
-        corr_all(ic, jc) = corr_val / real(clusters(jc)%n_inst, real64)
+        corr_all(ic, jc) = spin_correlation(sigma, clusters(jc)%inst)
       end do
     end do
   end subroutine compute_configuration_correlations
@@ -981,35 +852,6 @@ contains
     tmp = idx(pi); idx(pi) = idx(hi); idx(hi) = tmp
   end function partition_lomuto
 
-  subroutine isort(arr, nn)
-    implicit none
-    integer, intent(inout) :: arr(*)
-    integer, intent(in) :: nn
-    integer :: ia, ja, tmp
-    do ia = 1, nn - 1
-      do ja = ia + 1, nn
-        if (arr(ja) < arr(ia)) then
-          tmp = arr(ia); arr(ia) = arr(ja); arr(ja) = tmp
-        end if
-      end do
-    end do
-  end subroutine isort
-
-  function ilex_lt(a, b, nn) result(res)
-    implicit none
-    integer, intent(in) :: a(*), b(*), nn
-    logical :: res
-    integer :: ia
-    res = .false.
-    do ia = 1, nn
-      if (a(ia) < b(ia)) then
-        res = .true.; return
-      else if (a(ia) > b(ia)) then
-        return
-      end if
-    end do
-  end function ilex_lt
-
   subroutine sort_pi_order(idx, nn)
     implicit none
     integer, intent(in) :: nn
@@ -1038,20 +880,18 @@ contains
 
   ! ================================================================
   ! Write Warren-Cowley SRO parameters for all pair cluster types.
-  ! Pair correlations are recomputed from ENSEMBLE sigma vectors so
-  ! that the output is independent of the OUTSQS column ordering.
+  ! corr_all is indexed by the internal cluster, independent of OUTSQS column order.
   ! ================================================================
   subroutine write_wc_parameters()
     implicit none
-    integer :: iu, jj, jc, tt, ipair, ic, js, local_idx, n_pairs
-    integer :: sigma(npos)
+    integer :: iu, jj, jc, tt, ipair, ic, n_pairs
     integer, allocatable :: pair_jc(:)
     real(real64) :: pi_rand, factor, emin, beta, z, corr_val, T_inf_pi
-    real(real64), allocatable :: pair_corr(:,:), alpha_vals(:)
+    real(real64), allocatable :: alpha_vals(:)
     character(len=256) :: path_out
 
     pi_rand = (1.0_real64 - 2.0_real64 * x_comp)**2
-    factor  = 4.0_real64 * x_comp * (1.0_real64 - x_comp)
+    factor  = wc_scale(x_comp)
 
     ! Collect pair cluster indices in distance order (pi_order)
     n_pairs = 0
@@ -1072,24 +912,6 @@ contains
         ipair = ipair + 1
         pair_jc(ipair) = jc
       end if
-    end do
-
-    ! Compute pair correlations from ENSEMBLE sigma vectors
-    allocate (pair_corr(nic, n_pairs))
-    do ic = 1, nic
-      sigma = 1
-      do js = 1, nsubs
-        local_idx = indconf(ic, js) - atini + 1
-        sigma(local_idx) = -1
-      end do
-      do ipair = 1, n_pairs
-        jc = pair_jc(ipair)
-        corr_val = 0.0_real64
-        do js = 1, clusters(jc)%n_inst
-          corr_val = corr_val + sigma(clusters(jc)%inst(1, js)) * sigma(clusters(jc)%inst(2, js))
-        end do
-        pair_corr(ic, ipair) = corr_val / real(clusters(jc)%n_inst, real64)
-      end do
     end do
 
     allocate (alpha_vals(ntemp + 1))
@@ -1121,7 +943,7 @@ contains
           corr_val = 0.0_real64; z = 0.0_real64
           do ic = 1, nic
             if (abs(ene(ic) - emin) < 1.0e-10_real64) then
-              corr_val = corr_val + real(degen(ic), real64) * pair_corr(ic, ipair)
+              corr_val = corr_val + real(degen(ic), real64) * corr_all(ic, jc)
               z        = z        + real(degen(ic), real64)
             end if
           end do
@@ -1130,25 +952,25 @@ contains
           z    = 0.0_real64; corr_val = 0.0_real64
           do ic = 1, nic
             z        = z        + real(degen(ic), real64) * exp(-beta * (ene(ic) - emin))
-            corr_val = corr_val + real(degen(ic), real64) * exp(-beta * (ene(ic) - emin)) * pair_corr(ic, ipair)
+            corr_val = corr_val + real(degen(ic), real64) * exp(-beta * (ene(ic) - emin)) * corr_all(ic, jc)
           end do
         end if
-        alpha_vals(tt) = (corr_val / z - pi_rand) / factor
+        alpha_vals(tt) = warren_cowley(corr_val / z,x_comp)
       end do
 
       T_inf_pi = 0.0_real64
       do ic = 1, nic
-        T_inf_pi = T_inf_pi + real(degen(ic), real64) * pair_corr(ic, ipair)
+        T_inf_pi = T_inf_pi + real(degen(ic), real64) * corr_all(ic, jc)
       end do
       T_inf_pi = T_inf_pi / sum(real(degen(1:nic), real64))
-      alpha_vals(ntemp + 1) = (T_inf_pi - pi_rand) / factor
+      alpha_vals(ntemp + 1) = warren_cowley(T_inf_pi,x_comp)
 
       write (iu, '(i5, 2x, f8.4, 2x, i5, *(2x, f10.4))') &
         ipair, clusters(jc)%char_dist, clusters(jc)%n_inst, alpha_vals(1:ntemp+1)
     end do
 
     close (iu)
-    deallocate (pair_corr, pair_jc, alpha_vals)
+    deallocate (pair_jc, alpha_vals)
 
     write (*, '(a,i0,a)') " > WC SRO parameters: ", n_pairs, " pair types"
     write (*, '(a,a)') " > Written to ", trim(path_out)

@@ -165,9 +165,9 @@ from within ``nXX/random/``:
 Relationship to Metropolis MC
 -----------------------------
 
-``randomsod`` and ``mcsod`` are complementary:
+``sod_random.sh`` and ``sod_mc.sh`` serve different sampling goals.
 
-- ``randomsod`` samples geometry uniformly with no Hamiltonian, ideal for
+- ``sod_random.sh`` samples geometry uniformly with no Hamiltonian, ideal for
   building large candidate sets (e.g. for SQS/GQS selection) before any DFT.
-- ``mcsod`` (see :doc:`cpme_mc`) runs an energy-biased Metropolis walk with the
-  CPME Hamiltonian to sample the low-energy, finite-temperature ensemble.
+- ``sod_mc.sh`` runs a Metropolis walk with the selected CPME or CE Hamiltonian
+  to sample the finite-temperature ensemble (see :doc:`cpme_mc`).

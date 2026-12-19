@@ -20,9 +20,10 @@
 
 module ensemble_io
   use iso_fortran_env, only: real64, error_unit
+  use ieee_arithmetic, only: ieee_is_finite
   implicit none
   private
-  public :: write_ensemble, read_ensemble, read_energies_file
+  public :: write_ensemble, write_ensemble_header, read_ensemble, read_energies_file
   integer, parameter :: ensemble_line_len = 65536
 
 contains
@@ -51,11 +52,45 @@ contains
     character(len=*), intent(in)           :: symbols(:,:)    ! (ntarget, max_nk+1)
     real(real64),     intent(in), optional :: tsampling       ! K, metropolis only
 
-    integer :: m, t, j, flat_off, conf_off, nsubs_t_tot, nsubs_tot, nrem, sum_nk, sum_degen
+    integer :: m, t, flat_off, conf_off, nsubs_t_tot, nsubs_tot, sum_nk, sum_degen
     integer, allocatable :: gconf(:)
-    character(len=20) :: tstr
 
     sum_degen = sum(degen(1:nic))
+
+    call write_ensemble_header(unit_out,ntarget,nk,nsubs_flat,npos_t,nic,sum_degen,source,orig_sym,symbols,tsampling)
+
+    ! Data rows
+    sum_nk    = sum(nk(1:ntarget))
+    nsubs_tot = sum(nsubs_flat(1:sum_nk))
+    if (nsubs_tot > 0) allocate(gconf(nsubs_tot))
+
+    do m = 1, nic
+      if (nsubs_tot > 0) then
+        flat_off = 0
+        conf_off = 0
+        do t = 1, ntarget
+          nsubs_t_tot = sum(nsubs_flat(flat_off+1:flat_off+nk(t)))
+          gconf(conf_off+1:conf_off+nsubs_t_tot) = &
+            indconf(m, conf_off+1:conf_off+nsubs_t_tot) + atini_t(t) - 1
+          flat_off = flat_off + nk(t)
+          conf_off = conf_off + nsubs_t_tot
+        end do
+      end if
+      write(unit_out, '(I0,1X,I0)', advance='no') m, degen(m)
+      if (nsubs_tot > 0) write(unit_out, '(*(1X,I0))', advance='no') gconf(1:nsubs_tot)
+      write(unit_out, *)
+    end do
+
+    if (allocated(gconf)) deallocate(gconf)
+  end subroutine write_ensemble
+
+
+  subroutine write_ensemble_header(unit_out,ntarget,nk,nsubs_flat,npos_t,nic,sum_degen,source,orig_sym,symbols,tsampling)
+    integer, intent(in) :: unit_out,ntarget,nic,sum_degen,nk(:),nsubs_flat(:),npos_t(:)
+    character(*), intent(in) :: source,orig_sym(:),symbols(:,:)
+    real(real64), optional, intent(in) :: tsampling
+    integer :: t,j,flat_off,nrem
+    character(20) :: tstr
 
     ! Line 1: ensemble type + nic + sum of degeneracies
     select case (trim(source))
@@ -102,31 +137,7 @@ contains
     end do
     write(unit_out, *)
 
-    ! Data rows
-    sum_nk    = sum(nk(1:ntarget))
-    nsubs_tot = sum(nsubs_flat(1:sum_nk))
-    if (nsubs_tot > 0) allocate(gconf(nsubs_tot))
-
-    do m = 1, nic
-      if (nsubs_tot > 0) then
-        flat_off = 0
-        conf_off = 0
-        do t = 1, ntarget
-          nsubs_t_tot = sum(nsubs_flat(flat_off+1:flat_off+nk(t)))
-          gconf(conf_off+1:conf_off+nsubs_t_tot) = &
-            indconf(m, conf_off+1:conf_off+nsubs_t_tot) + atini_t(t) - 1
-          flat_off = flat_off + nk(t)
-          conf_off = conf_off + nsubs_t_tot
-        end do
-      end if
-      write(unit_out, '(I0,1X,I0)', advance='no') m, degen(m)
-      if (nsubs_tot > 0) write(unit_out, '(*(1X,I0))', advance='no') gconf(1:nsubs_tot)
-      write(unit_out, *)
-    end do
-
-    if (allocated(gconf)) deallocate(gconf)
-  end subroutine write_ensemble
-
+  end subroutine write_ensemble_header
 
   ! Read an ENSEMBLE file (format version 3 only).
   !
@@ -392,7 +403,7 @@ contains
     integer,          intent(out) :: n_missing
     logical, optional, intent(out) :: e_mask(mm)
 
-    integer      :: unit_in, ios, m_read
+    integer      :: unit_in, ios, m_read, line_no, split
     real(real64) :: e_read
     character(len=256) :: line
     logical      :: e_present(mm)
@@ -405,27 +416,42 @@ contains
     open(newunit=unit_in, file=trim(filename), status='old', action='read', iostat=ios)
     if (ios /= 0) return
 
+    line_no = 0
     do
       read(unit_in, '(A)', iostat=ios) line
-      if (ios /= 0) exit
+      if (is_iostat_end(ios)) exit
+      line_no = line_no + 1
+      if (ios /= 0) goto 900
+      do split = 1, len_trim(line)
+        if (line(split:split) == achar(9)) line(split:split) = ' '
+      end do
       line = adjustl(line)
+      split = index(line,'#')
+      if (split > 0) line(split:) = ' '
       if (len_trim(line) == 0) cycle
-      if (line(1:1) == '#') cycle
-      read(line, *, iostat=ios) m_read, e_read
-      if (ios /= 0) then
-        close(unit_in)
-        return
-      end if
-      if (m_read >= 1 .and. m_read <= mm) then
-        energies(m_read)  = e_read
-        e_present(m_read) = .true.
-      end if
+      ! List-directed input alone accepts null fields, repetition and '/'.
+      split = index(line,' ')
+      if (split < 2) goto 900
+      read(line(:split-1), *, iostat=ios) m_read
+      if (ios /= 0 .or. verify(line(:split-1),'+0123456789') /= 0) goto 900
+      if (m_read < 1 .or. m_read > mm) goto 900
+      if (e_present(m_read)) goto 900
+      line = adjustl(line(split:))
+      if (verify(trim(line),'+-0123456789.eEdD') /= 0) goto 900
+      read(line, *, iostat=ios) e_read
+      if (ios /= 0) goto 900
+      if (.not. ieee_is_finite(e_read)) goto 900
+      energies(m_read) = e_read
+      e_present(m_read) = .true.
     end do
     close(unit_in)
 
     n_missing = count(.not. e_present)
     if (present(e_mask)) e_mask = e_present
     ok        = .true.
+    return
+900 write(error_unit,'(a,i0)') 'Invalid or duplicate energy in '//trim(filename)//' at line ',line_no
+    close(unit_in)
   end subroutine read_energies_file
 
 end module ensemble_io

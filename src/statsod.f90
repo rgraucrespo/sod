@@ -22,16 +22,23 @@ program stats
 
   use iso_fortran_env, only: real64
   use ensemble_io,     only: read_energies_file
+  use ieee_arithmetic, only: ieee_is_finite
   implicit none
 
-  integer, parameter :: nconfmax = 1000000, ncolmax = 10, npointsmax = 800, ntempmax = 1000
-  real(real64), parameter :: kb = 8.61734e-5_real64, tolprob = 1.0e-12_real64, tolminspec = 1.0e-6_real64
+  integer, parameter :: nconfmax = 1000000
+  ! CODATA: k_B = 1.380649e-23 J/K divided by e = 1.602176634e-19 C, both
+  ! exact since the 2019 SI redefinition.  mcsod and mcstatsod have always
+  ! used this value; statsod, gcstatsod, gqssod and combsod carried
+  ! 8.61734e-5 until 0.93, which differs by 8e-7 relative.
+  real(real64), parameter :: kb = 8.617333262e-5_real64, tolprob = 1.0e-12_real64, tolminspec = 1.0e-6_real64
   integer :: m, auxm, mm, ncol, npoints, col, tt, ntt, point, ios
   integer :: colon_pos, kpos, kpos2
   integer :: memin, memax, n_missing
   logical :: ene_ok
   real(real64)  :: emin, emax, maxspec
-  real(real64), dimension(ntempmax) :: z, e, f, s, t
+  real(real64), allocatable :: z(:), e(:), f(:), s(:), t(:), larger(:)
+  integer :: line_no
+  character(len=256) :: line
   real(real64) :: zinf, einf, sinf
   real(real64) :: tsampling, sum_omega
   real(real64), dimension(nconfmax) :: ene, erel
@@ -39,11 +46,13 @@ program stats
   real(real64), dimension(nconfmax) :: pinf
   integer, dimension(nconfmax) :: omega
   real(real64), dimension(:,:), allocatable :: data
-  real(real64), dimension(ncolmax, ntempmax) :: avedata
+  real(real64), allocatable :: avedata(:,:)
   real(real64), dimension(:,:), allocatable :: spec
-  real(real64), dimension(npointsmax, ntempmax) :: avespec
-  real(real64), dimension(ncolmax) :: avedatainf
-  real(real64), dimension(npointsmax) :: xspec, avespecinf
+  ! Sized from the SPECTRA file once npoints is known: it is the user's choice
+  ! of grid, and a fixed bound here was silently overrun rather than reported.
+  real(real64), dimension(:,:), allocatable :: avespec
+  real(real64), allocatable :: avedatainf(:)
+  real(real64), dimension(:), allocatable :: xspec, avespecinf
   character(len=30) fmtemplist
   character(len=200) :: ensemble_line
   character(len=20) :: arg
@@ -59,7 +68,7 @@ program stats
   end if
 
   if (.not. quiet) then
-    write (*, '(A)') "SOD (Site-Occupancy Disorder) version 0.92 - statsod"
+    write (*, '(A)') "SOD (Site-Occupancy Disorder) version 0.93 - statsod"
   end if
   write (*, *) " > Statistical mechanics analysis..."
   write (*, *) ""
@@ -143,6 +152,7 @@ program stats
     write (*, *) "Error: could not parse ENSEMBLE header."
     stop 1
   end if
+  if (mm < 1 .or. mm > nconfmax) error stop 'Invalid or unsupported ENSEMBLE size'
   ! Skip target lines (contain 'sites' and '->') and column-header comment ('#')
   do
     read (11, '(a)', iostat=ios) ensemble_line
@@ -170,6 +180,8 @@ program stats
   end do
   close (11)
 
+  if (any(omega(:mm) <= 0)) error stop 'Non-positive degeneracy in ENSEMBLE'
+  allocate(t(64))
   metropolis_sample = (tsampling >= 0.0_real64)
 
 !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
@@ -187,13 +199,33 @@ program stats
     write (*, *) " > statsod probabilities use Omega/sum(Omega) at Tsampling = ", tsampling, " K."
   else
     if (temperatures_exists) then
-      tt = 1
+      ntt = 0
+      line_no = 0
       do
-        read (10, *, iostat=ios) t(tt)
-        if (ios /= 0) exit
-        tt = tt + 1
+        read (10, '(a)', iostat=ios) line
+        if (is_iostat_end(ios)) exit
+        line_no = line_no + 1
+        if (ios /= 0) error stop 'Cannot read TEMPERATURES'
+        do tt = 1, len_trim(line)
+          if (line(tt:tt) == achar(9)) line(tt:tt) = ' '
+        end do
+        line = adjustl(line)
+        if (len_trim(line) == 0) cycle
+        if (ntt == size(t)) then
+          allocate(larger(2*ntt))
+          larger(:ntt) = t
+          call move_alloc(larger,t)
+        end if
+        ntt = ntt + 1
+        t(ntt) = -1
+        read(line, *, iostat=ios) t(ntt)
+        if (ios /= 0 .or. verify(trim(line),'+-0123456789.eEdD') /= 0 .or. &
+            .not. ieee_is_finite(t(ntt)) .or. t(ntt) < 0) then
+          write(*,'(a,i0)') 'Invalid TEMPERATURES entry at line ',line_no
+          stop 1
+        end if
       end do
-      ntt = tt - 1
+      if (ntt == 0) error stop 'Empty TEMPERATURES'
       close (10)
     else
       t(1) = 0.0_real64
@@ -204,7 +236,7 @@ program stats
   end if
 
   allocate (p(mm, ntt))
-  allocate (data(ncolmax, mm))
+  allocate(z(ntt),e(ntt),f(ntt),s(ntt))
 
   !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
   !      Read ENERGIES
@@ -226,7 +258,10 @@ program stats
 
   if (data_exists) then
 
-    read (13, *) ncol
+    ncol = 0
+    read (13, *, iostat=ios) ncol
+    if (ios /= 0 .or. ncol < 1) error stop 'Invalid DATA column count'
+    allocate(data(ncol,mm), avedata(ncol,ntt), avedatainf(ncol))
     do m = 1, mm
       read (13, *) data(1:ncol, m)
     end do
@@ -241,7 +276,13 @@ program stats
     write (*, *) "Reading SPECTRA file..."
     write (*, *)
     read (14, *) npoints
+    if (npoints < 1) then
+      write (*, *) "Error: SPECTRA declares ", npoints, " points on its first line."
+      stop 1
+    end if
     allocate (spec(npoints, mm))
+    allocate (avespec(npoints, ntt))
+    allocate (xspec(npoints), avespecinf(npoints))
     do m = 1, mm
       read (14, *) spec(1:npoints, m)
     end do
@@ -373,22 +414,14 @@ program stats
     else if (t(tt) == 0.0_real64) then
 
 !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-!          T=0 K: trivial case — all probability on the lowest-energy config
-!cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-
-      p(1:mm, tt) = 0.0_real64
-      p(memin, tt) = 1.0_real64
+!          Canonical limit over all microstates at the exact minimum.
+      z(tt) = sum(real(omega(:mm),real64), mask=ene(:mm) == emin)
+      p(:,tt) = merge(real(omega(:mm),real64)/z(tt), 0.0_real64, ene(:mm) == emin)
       e(tt) = emin
       f(tt) = emin
-      s(tt) = 0.0_real64
-
-      if (data_exists) then
-        avedata(1:ncol, tt) = data(1:ncol, memin)
-      end if
-
-      if (spectra_exists) then
-        avespec(1:npoints, tt) = spec(1:npoints, memin)
-      end if
+      s(tt) = kb*log(z(tt))
+      if (data_exists) avedata(:,tt) = matmul(data,p(:,tt))
+      if (spectra_exists) avespec(:,tt) = matmul(spec,p(:,tt))
 
     else
 
@@ -461,11 +494,23 @@ program stats
 !          Write PROBABILITIES for each temperature T
 !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
     write (20, 100) "Temperature=", t(tt)
-100 format(a12, 2x, f10.4)
-    write (20, *) "        m  omega(m)   Erel(m)/eV       p(m)        p(m)/omega(m)"
+100 format(a12, 2x, f14.4)
+! f10.4 overflowed to asterisks at 100000 K and above, which turns the
+! block header into something no reader can identify -- the rows then look
+! like a continuation of the previous temperature.
+    write (20, 102) "m", "omega(m)", "Erel(m)/eV", "p(m)", "p(m)/omega(m)"
     do m = 1, mm
       write (20, 101) m, omega(m), erel(m), p(m, tt), p(m, tt)/omega(m)
-101   format(i10, 2x, i8, 2x, e12.6, 2x, f10.4, 2x, e12.4)
+101   format(i10, 2x, i8, 2x, e12.6, 2x, es16.8e3, 2x, es16.8e3)
+102 format(a10, 2x, a8, 2x, a12, 2x, a16, 2x, a16)
+! p(m) was f10.4 until 0.93.  Four decimals silently floor any probability
+! below 5e-5 to zero, so for a large ensemble the column neither sums to one
+! nor lets a tool downstream reconstruct the weights; sod2cif reads this file
+! rather than recomputing the Boltzmann average, and needs the digits.
+! The e3 is not decoration: without an explicit exponent width Fortran drops
+! the 'E' altogether once the exponent reaches three digits, writing 5.6E-303
+! as 5.6-303, which no other language will read back as a number.  A low
+! temperature over a wide energy range reaches that range easily.
     end do
 
     write (20, *)
@@ -484,7 +529,7 @@ program stats
 
     if (data_exists) then
       write (22, 201) t(tt), avedata(1:ncol, tt)
-201   format(f10.1, 2x, 10(f10.4, 2x))
+201   format(f10.1, 2x, *(f10.4, 2x))
     end if
 
     !cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
@@ -514,7 +559,7 @@ program stats
     sinf = kb*log(zinf)
 
     write (20, *) "Infinite Temperature Limit"
-    write (20, *) "        m  omega(m)   Erel(m)/eV       p(m)      p(m)/omega(m)"
+    write (20, 102) "m", "omega(m)", "Erel(m)/eV", "p(m)", "p(m)/omega(m)"
     do m = 1, mm
       write (20, 101) m, omega(m), erel(m), pinf(m), pinf(m)/omega(m)
     end do
@@ -530,7 +575,7 @@ program stats
         end do
       end do
       write (22, 301) adjustr("Infinite"), avedatainf(1:ncol)
-301   format(a10, 2x, 10(f10.4, 2x))
+301   format(a10, 2x, *(f10.4, 2x))
     end if
 
     if (spectra_exists) then

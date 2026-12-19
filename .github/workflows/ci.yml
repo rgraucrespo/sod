@@ -34,8 +34,13 @@ jobs:
         ln -sf "$gfbin" "$HOME/.local/bin/gfortran"
         echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
+    - name: Build with array bounds checks on Linux
+      if: runner.os == 'Linux'
+      run: make all testbin OPTFLAGS="-O2 -fcheck=bounds"
+
     - name: Build
-      run: make all
+      if: runner.os != 'Linux'
+      run: make all testbin
 
     - name: Run tests
       run: bin/sod_run_tests.sh

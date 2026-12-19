@@ -1,18 +1,27 @@
 !*******************************************************************************
-!    mcsod — Monte Carlo sampling with SOD effective Hamiltonian (CPME).
+!    mcsod — Monte Carlo sampling with SOD CPME and CE Hamiltonians.
 !
-!    Runs one Metropolis MC chain at the temperature supplied as a positional
-!    argument and writes output to nXX/MCT_TTTK/CPMEx/.
+!    Runs a Metropolis MC chain at each temperature and writes output to nXX/MCT_TTTK/CPMEx/.
 !    For uniform random sampling (energy-free, all moves accepted) use randomsod.
 !
 !    Required input files: INMC, INSOD, EQMATRIX, SGO, the CPME training data
-!    (n00/ENERGIES, …) and a temperature: mcsod <temperature/K>.
+!    (n00/ENERGIES, …) and TEMPERATURES.
 !
 !    Part of the SOD package (v0.91) — GNU GPL v3+.
 !*******************************************************************************
 
 program mcsod
-  use iso_fortran_env, only: real64, int64, error_unit
+  use iso_fortran_env, only: real64, int64, error_unit, iostat_end
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+  use mc_temperatures, only: read_mc_temperatures
+  use model_identity, only: model_fingerprint, stream_fingerprint
+  use mc_engine, only: metropolis_accept
+  use ce_mc, only: run_ce_ladder,run_ce_critical
+  use ce_coupling_io, only: lambda_job,lambda_prepare,lambda_publish,valid_point_directory
+  use insod_reader, only: insod_t, read_insod
+  use ce_orbits, only: ce_parent, load_ce_parent
+  use mc_environments, only: environment_request, environment_observer, init_environments
+  use cpme_observables, only: cpme_observer
   use cpmemod
   use ensemble_io,     only: write_ensemble
   use config_sampling, only: mc_random_subset, seed_rng_clock, seed_rng_fixed, &
@@ -22,15 +31,27 @@ program mcsod
   integer :: target_level, ios, iseed, isym_reduction, write_trace
   integer :: arg_count, mkdir_status, copy_status, iarg
   real(real64) :: restart_prob_in
-  real(real64) :: requested_temperature
-  integer :: n_equil, n_prod
-  logical :: use_symmetry_reduction, recal_ok
-  character(len=32) :: seed_label, arg_text, level_dir, cpme_variant, temp_dir
+  real(real64) :: requested_temperature,random_energy
+  real(real64), allocatable :: temperatures(:)
+  integer :: itemp,model_unit
+  character(16) :: identity
+  integer :: n_equil, n_prod, mc_repeats(3), n_meas
+  real(real64) :: observe_cutoff
+  integer :: snapshot_stride, lambda_steps, critical_cell(3), axis
+  type(lambda_job) :: coupling_job
+  type(environment_request), allocatable :: requests(:)
+  type(environment_request) :: environment
+  logical :: has_stride,critical_scan,list_cells
+  logical :: use_symmetry_reduction, recal_ok, use_ce
+  character(32) :: setting, hamiltonian, surplus
+  character(:), allocatable :: ce_model_path
+  character(len=32) :: seed_label, level_dir, cpme_variant, temp_dir
+  character(32) :: worker_arg
   integer :: unit_in
   character(len=256) :: line, start_config_line, model_filename_arg
   character(len=256) :: output_dir, energies_dir
 
-  write (*, '(A)') "SOD (Site-Occupancy Disorder) version 0.92 - mcsod"
+  write (*, '(A)') "SOD (Site-Occupancy Disorder) version 0.93 - mcsod"
 
   ! --- Read INMC ---
   open(newunit=unit_in, file='INMC', status='old', action='read', iostat=ios)
@@ -109,45 +130,171 @@ program mcsod
     stop 1
   end if
 
+  use_ce = .false.
+  mc_repeats = 0
+  n_meas = 10
+  has_stride = .false.
+  observe_cutoff = -1
+  snapshot_stride = 0
+  lambda_steps = 0
+  critical_scan = .false.
+  allocate(requests(0))
+  call read_next_data_line(unit_in, line, ios)
+  if (ios == 0) then
+    setting = ''
+    hamiltonian = ''
+    read(line,*,iostat=ios) setting, hamiltonian
+    call to_lower(setting)
+    call to_lower(hamiltonian)
+    if (ios /= 0 .or. setting /= 'hamiltonian') error stop 'Expected hamiltonian CE or CPME in INMC'
+    select case (trim(hamiltonian))
+    case ('ce')
+      use_ce = .true.
+    case ('cpme')
+      continue
+    case default
+      error stop 'INMC Hamiltonian must be CE or CPME'
+    end select
+    do
+      call read_next_data_line(unit_in,line,ios)
+      if (ios == iostat_end) exit
+      if (ios /= 0) error stop 'Invalid trailing INMC option'
+      read(line,*,iostat=ios) setting
+      if (ios /= 0) error stop 'Invalid INMC option'
+      call to_lower(setting)
+      select case (setting)
+      case ('mc_cell')
+        if (.not. use_ce .or. any(mc_repeats /= 0)) error stop 'mc_cell is a single CE-only INMC option'
+        read(line,*,iostat=ios) setting, mc_repeats
+        if (ios /= 0 .or. any(mc_repeats < 1)) error stop 'Expected mc_cell with three positive repeat counts in INMC'
+        read(line,*,iostat=ios) setting, mc_repeats, surplus
+      case ('n_meas')
+        if (has_stride) error stop 'Duplicate n_meas in INMC'
+        n_meas = 0
+        read(line,*,iostat=ios) setting,n_meas
+        if (ios /= 0 .or. n_meas < 1) error stop 'Expected positive n_meas in INMC'
+        has_stride = .true.
+        read(line,*,iostat=ios) setting,n_meas,surplus
+      case ('environment')
+        environment = environment_request()
+        read(line,*,iostat=ios) setting,environment%symbol,environment%cutoff
+        if (ios /= 0 .or. environment%symbol == '' .or. .not. ieee_is_finite(environment%cutoff) &
+            .or. environment%cutoff <= 0) error stop 'Expected environment SYMBOL positive-cutoff in INMC'
+        requests = [requests,environment]
+        read(line,*,iostat=ios) setting,environment%symbol,environment%cutoff,surplus
+      case ('snapshots')
+        if (.not. use_ce .or. snapshot_stride /= 0) error stop 'snapshots is a single CE-only INMC option'
+        read(line,*,iostat=ios) setting,snapshot_stride
+        if (ios /= 0 .or. snapshot_stride < 1) error stop 'Expected positive snapshots stride in INMC'
+        read(line,*,iostat=ios) setting,snapshot_stride,surplus
+      case ('lambda_ladder')
+        if (.not. use_ce .or. lambda_steps /= 0) error stop 'lambda_ladder is a single CE-only INMC option'
+        if (scan(line,',/*!'//achar(34)//achar(39)) /= 0) error stop 'Expected lambda_ladder with one positive integer in INMC'
+        read(line,*,iostat=ios) setting,lambda_steps
+        if (ios /= 0 .or. lambda_steps < 1 .or. lambda_steps == huge(lambda_steps)) &
+          error stop 'Expected lambda_ladder with one positive integer in INMC'
+        read(line,*,iostat=ios) setting,lambda_steps,surplus
+      case ('critical_scan')
+        if (.not. use_ce .or. critical_scan) error stop 'critical_scan is a single CE-only INMC option'
+        critical_scan = .true.
+        read(line,*,iostat=ios) setting,surplus
+      case ('observe_cutoffs')
+        if (observe_cutoff >= 0) error stop 'Duplicate observe_cutoffs in INMC'
+        read(line,*,iostat=ios) setting,observe_cutoff
+        if (ios /= 0 .or. .not. ieee_is_finite(observe_cutoff) .or. observe_cutoff < 0) &
+          error stop 'Expected one nonnegative pair cutoff in INMC observe_cutoffs'
+        read(line,*,iostat=ios) setting,observe_cutoff,surplus
+      case default
+        error stop 'Unknown trailing INMC option'
+      end select
+      if (ios /= iostat_end) error stop 'Unexpected fields after INMC option'
+    end do
+  else if (ios /= iostat_end) then
+    error stop 'Could not read INMC'
+  end if
+  ce_model_path = ''
+  list_cells = .false.
+  critical_cell = 0
   close(unit_in)
 
-  ! Parse command-line arguments: collect positional args; handle -model flag
-  requested_temperature = 0.0_real64
-  arg_text = ''
+  ! Parse model selection and CE worker arguments.
   arg_count = command_argument_count()
   iarg = 1
   do while (iarg <= arg_count)
     call get_command_argument(iarg, model_filename_arg)
-    if (trim(model_filename_arg) == '-model') then
+    select case (trim(model_filename_arg))
+    case ('-model')
       if (iarg + 1 > arg_count) then
         write(error_unit,'(A)') ' Error: -model requires a filename argument.'
         stop 1
       end if
       iarg = iarg + 1
       call get_command_argument(iarg, model_filename_arg)
-      call cpme_set_model_filename(trim(model_filename_arg))
-      write(*,'(A,A)') ' > Using model file: ', trim(model_filename_arg)
-    else
-      ! Treat as positional; only one positional arg expected (temperature)
-      if (arg_text == '') then
-        arg_text = trim(model_filename_arg)
+      if (use_ce) then
+        ce_model_path = trim(model_filename_arg)
       else
-        write(error_unit,'(A,A)') ' Error: unexpected argument: ', trim(model_filename_arg)
-        stop 1
+        call cpme_set_model_filename(trim(model_filename_arg))
       end if
-    end if
+      write(*,'(A,A)') ' > Using model file: ', trim(model_filename_arg)
+    case ('-list-critical-cells')
+      list_cells = .true.
+    case ('-critical-cell')
+      if (iarg+3 > arg_count) error stop 'Missing critical cell repeat dimensions'
+      do axis = 1,3
+        call get_command_argument(iarg+axis,model_filename_arg)
+        read(model_filename_arg,*,iostat=ios) critical_cell(axis)
+        if (ios /= 0 .or. critical_cell(axis) < 1) error stop 'Invalid critical cell repeat dimension'
+      end do
+      iarg = iarg+3
+    case ('-prepare-lambda')
+      coupling_job%point = lambda_prepare
+    case ('-lambda-point','-finish-lambda')
+      coupling_job%point = lambda_publish
+      if (trim(model_filename_arg) == '-lambda-point') then
+        if (iarg+2 > arg_count) error stop 'Missing coupling worker directory or point'
+        call get_command_argument(iarg+2,worker_arg,status=ios)
+        if (ios /= 0) error stop 'Invalid coupling worker point'
+        read(worker_arg,*,iostat=ios) coupling_job%point
+        if (ios /= 0 .or. coupling_job%point < 1 .or. coupling_job%point > lambda_steps) &
+          error stop 'Invalid coupling worker point'
+      end if
+      if (iarg+1 > arg_count) error stop 'Missing coupling worker directory'
+      call get_command_argument(iarg+1,coupling_job%directory,status=ios)
+      if (ios /= 0 .or. .not. valid_point_directory(coupling_job%directory)) error stop 'Invalid coupling worker directory'
+      iarg = iarg+1
+      if (coupling_job%point > 0) iarg = iarg+1
+    case default
+      write(error_unit,'(A,A)') ' Error: unexpected argument: ', trim(model_filename_arg)
+      stop 1
+    end select
     iarg = iarg + 1
   end do
 
-  if (arg_text == '') then
-    write(error_unit, '(A)') ' Error: mcsod requires a temperature argument, e.g. mcsod 600.0'
-    stop 1
+  if ((list_cells .or. any(critical_cell /= 0)) .and. .not. critical_scan) &
+    error stop 'Critical cell workers require critical_scan in INMC'
+  if (coupling_job%point /= 0 .and. (.not. use_ce .or. lambda_steps == 0)) &
+    error stop 'Coupling workers require lambda_ladder in INMC'
+  if (use_ce) then
+    if (use_symmetry_reduction .or. restart_prob_in /= 0.0_real64) &
+      error stop 'For CE, set symmetry reduction and restart probability to zero in INMC'
+    if (critical_scan) then
+      if (any(mc_repeats /= 0) .or. lambda_steps /= 0) error stop 'critical_scan uses CE_CELLS for the temperature ladders'
+      if (all(critical_cell > 0)) then
+        write(*,'(a,3(1x,i0))') '  CE critical scan repeats',critical_cell
+        call run_ce_ladder(ce_model_path,critical_cell,n_equil,n_prod,iseed,start_config_line,write_trace,n_meas, &
+          observe_cutoff,requests,snapshot_stride,0,critical_scan=.true.,parallel_cell=.true.)
+      else
+        call run_ce_critical(ce_model_path,n_equil,n_prod,iseed,start_config_line,write_trace,n_meas, &
+          observe_cutoff,requests,snapshot_stride,list_cells)
+      end if
+    else
+      call run_ce_ladder(ce_model_path,mc_repeats,n_equil,n_prod,iseed,start_config_line,write_trace,n_meas, &
+        observe_cutoff,requests,snapshot_stride,lambda_steps,coupling_job=coupling_job)
+    end if
+    stop
   end if
-  read(arg_text, *, iostat=ios) requested_temperature
-  if (ios /= 0 .or. requested_temperature <= 0.0_real64) then
-    write(error_unit, '(A,A)') ' Error: invalid mcsod temperature argument: ', trim(arg_text)
-    stop 1
-  end if
+
+  call read_mc_temperatures('TEMPERATURES',temperatures)
 
   ! --- Print parameters ---
   write(*, '(A)') ' --- MC parameters ----------------------------------------------------------'
@@ -160,7 +307,6 @@ program mcsod
     write(seed_label, '(I0)') iseed
   end if
   write(*, '(A,A)')        '  Random seed       : ', trim(seed_label)
-  write(*, '(A,F10.2,A)')  '  Temperature       : ', requested_temperature, ' K'
   if (use_symmetry_reduction) then
     write(*, '(A)')          '  Symmetry          : on'
   else
@@ -188,32 +334,43 @@ program mcsod
   call cpme_initialize_model(target_level)
   recal_ok = .true.
   if (cpme_energies_available()) call cpme_preload_recalibration(target_level, recal_ok)
+  if (.not. recal_ok) error stop 'CPME calibration failed'
   call cpme_print_model_summary()
+  open(newunit=model_unit,status='scratch',access='stream',form='unformatted',action='readwrite')
+  call cpme_reference(model_unit,target_level,random_energy)
+  if (.not. ieee_is_finite(random_energy)) error stop 'Invalid CPME random energy'
+  identity = stream_fingerprint(model_unit)
+  close(model_unit)
 
   call format_level_directory(target_level, level_dir)
   call format_cpme_variant_directory(cpme_get_choice(), cpme_variant)
 
-  ! Output layout: nXX/MCT_TK/CPMEx/{ENSEMBLE,ENERGIES} (the walk is Hamiltonian-driven).
-  call format_metropolis_directory(requested_temperature, temp_dir)
-  output_dir   = trim(level_dir)//'/'//trim(temp_dir)//'/'//trim(cpme_variant)
-  energies_dir = output_dir
+  ! Start a fresh chain at each temperature without replaying the RNG stream.
+  do itemp = size(temperatures),1,-1
+    requested_temperature = temperatures(itemp)
+    ! Output layout: nXX/MCT_TK/CPMEx/{ENSEMBLE,ENERGIES} (the walk is Hamiltonian-driven).
+    call format_metropolis_directory(requested_temperature, temp_dir)
+    output_dir   = trim(level_dir)//'/'//trim(temp_dir)//'/'//trim(cpme_variant)
+    energies_dir = output_dir
 
-  call execute_command_line('mkdir -p '//trim(output_dir), exitstat=mkdir_status)
-  if (mkdir_status /= 0) then
-    write(error_unit,'(A,A)') ' Error: could not create output directory ', trim(output_dir)
-    stop 1
-  end if
-  call execute_command_line('cp INMC '//trim(output_dir)//'/INMC', exitstat=copy_status)
-  if (copy_status /= 0) then
-    write(*,'(A,A)') ' Warning: could not copy INMC to ', trim(output_dir)
-  end if
+    call execute_command_line('mkdir -p '//trim(output_dir), exitstat=mkdir_status)
+    if (mkdir_status /= 0) then
+      write(error_unit,'(A,A)') ' Error: could not create output directory ', trim(output_dir)
+      stop 1
+    end if
+    call execute_command_line('cp INMC '//trim(output_dir)//'/INMC', exitstat=copy_status)
+    if (copy_status /= 0) then
+      write(*,'(A,A)') ' Warning: could not copy INMC to ', trim(output_dir)
+    end if
 
-  ! --- Run MC ---
-  write(*, '(A,F10.2,A)') '  Running Metropolis MC at ', requested_temperature, ' K'
-  write(*, *)
-  call run_mc(target_level, requested_temperature, n_equil, n_prod, restart_prob_in, &
-              use_symmetry_reduction, write_trace, &
-              start_config_line, output_dir, energies_dir)
+    ! --- Run MC ---
+    write(*, '(A,F10.2,A)') '  Running Metropolis MC at ', requested_temperature, ' K'
+    write(*, *)
+    call run_mc(target_level, requested_temperature, n_equil, n_prod, restart_prob_in, &
+                use_symmetry_reduction, write_trace, &
+                start_config_line, output_dir, energies_dir)
+
+  end do
 
   ! --- Cleanup ---
   call cpme_finalize_model()
@@ -316,6 +473,14 @@ contains
     logical :: do_block_sem
     integer(int64) :: total_omega
 
+    type(cpme_observer) :: observer
+    integer(int64) :: observation_stride
+    type(environment_observer), allocatable :: environments(:)
+    type(insod_t) :: observation_input
+    type(ce_parent) :: observation_parent
+    integer, allocatable :: environment_spin(:)
+    integer :: probe
+
     lev       = target_level
     npos_val  = cpme_get_npos()
     atini_val = cpme_get_target_atini()
@@ -325,6 +490,21 @@ contains
     call cpme_get_v0(v0_lo, v0_hi)
 
     outmc_path = trim(output_dir)//'/OUTMC'
+
+    if (observe_cutoff >= 0 .and. lev > 0 .and. lev < npos_val) then
+      observation_stride = int(n_meas,int64)*npos_val
+      call observer%init(observe_cutoff,n_prod,npos_val,observation_stride)
+    end if
+
+    if (size(requests) > 0 .and. lev > 0 .and. lev < npos_val) then
+      call read_insod('INSOD',observation_input)
+      call load_ce_parent(observation_input,'SGO',observation_parent)
+      call init_environments(observation_input,observation_parent,requests,lev,.false.,environments)
+      allocate(environment_spin(npos_val))
+      do probe = 1,size(environments)
+        call environments(probe)%reset(n_prod,int(n_meas,int64)*npos_val)
+      end do
+    end if
 
     if (lev == 0) then
       write(*, '(A)') ' > Level 0: single configuration — delegating to regular outputs.'
@@ -452,12 +632,7 @@ contains
       call apply_epsilon_energy(lev, trial_low_terms, trial_high_terms, trial_energy)
 
       delta_e = trial_energy - energy
-      if (delta_e <= 0.0_real64) then
-        accepted = .true.
-      else
-        call random_number(rand_num)
-        accepted = rand_num < exp(-beta * delta_e)
-      end if
+      accepted = metropolis_accept(beta, delta_e)
 
       if (accepted) then
         n_accepted_equil = n_accepted_equil + 1
@@ -521,6 +696,8 @@ contains
     ! =================================================================
     ! Phase 1b: Production
     ! =================================================================
+    if (observer%due(1,n_prod)) call observer%add(subset(:lev))
+    call record_environments(1,n_prod,subset(:lev),environments,environment_spin)
     do i_step = 2, n_prod
       trial_subset = subset
       call random_number(rand_num)
@@ -547,12 +724,7 @@ contains
       call apply_epsilon_energy(lev, trial_low_terms, trial_high_terms, trial_energy)
 
       delta_e = trial_energy - energy
-      if (delta_e <= 0.0_real64) then
-        accepted = .true.
-      else
-        call random_number(rand_num)
-        accepted = rand_num < exp(-beta * delta_e)
-      end if
+      accepted = metropolis_accept(beta, delta_e)
 
       if (accepted) then
         n_accepted_prod = n_accepted_prod + 1
@@ -613,6 +785,8 @@ contains
       end if
 
       visit_count(current_idx) = visit_count(current_idx) + 1
+      if (observer%due(i_step,n_prod)) call observer%add(subset(:lev))
+      if (allocated(environments)) call record_environments(i_step,n_prod,subset(:lev),environments,environment_spin)
 
       energy_trace(i_step) = energy
 
@@ -637,6 +811,7 @@ contains
     ! === Block-average SEM estimation from production energy trajectory ===
     ! SEM = std(block_means) / sqrt(n_blocks); blocks must be >> autocorrelation time.
     ! If SEM converges as n_blocks decreases (block size grows), the estimate is reliable.
+    sem_vals = -1
     do_block_sem = n_prod >= block_sizes(n_block_sizes)
     if (do_block_sem) then
       do i_b = 1, n_block_sizes
@@ -676,7 +851,7 @@ contains
     write(*, '(A,F10.2)')      '  Steps / site      : ', real(n_prod, real64) / real(npos_val, real64)
     write(*, '(A,I0)')         '  Stored configs    : ', n_unique
     write(*, '(A,I0,A,F5.1,A)') '  Accepted (prod.)  : ', n_accepted_prod, &
-      '  (', 100.0_real64 * real(n_accepted_prod, real64) / real(max(1, n_prod), real64), ' %)'
+      '  (', 100.0_real64 * real(n_accepted_prod, real64) / real(max(1, n_prod-1), real64), ' %)'
     write(*, '(A)') ' ---------------------------------------------------------------------------'
     write(*, *)
 
@@ -782,7 +957,7 @@ contains
     write(unit_out,'(A,I0,A,F5.1,A)') '  Accepted (equil.) : ', n_accepted_equil, &
       '  (', 100.0_real64 * real(n_accepted_equil, real64) / real(max(1, n_equil), real64), ' %)'
     write(unit_out,'(A,I0,A,F5.1,A)') '  Accepted (prod.)  : ', n_accepted_prod, &
-      '  (', 100.0_real64 * real(n_accepted_prod, real64) / real(max(1, n_prod), real64), ' %)'
+      '  (', 100.0_real64 * real(n_accepted_prod, real64) / real(max(1, n_prod-1), real64), ' %)'
     write(unit_out,'(A)') ' -----------------------------------------------------------------'
     write(unit_out,'(A)',advance='no') '  eps_low           :'
     do k = 0, max(1, max_lo)
@@ -817,6 +992,15 @@ contains
         '        If SEM grows as n_blocks decreases, increase n_prod or n_equil.'
     end if
     write(unit_out,'(A)') ' ================================================================='
+    call observer%write_summary(unit_out,lev)
+    if (allocated(environments)) then
+      do probe = 1,size(environments)
+        call environments(probe)%write_summary(unit_out)
+      end do
+    end if
+    write(unit_out,'(a,4(1x,a),3(1x,i0),3(1x,es25.16e3))') 'cpme_ti_v1',trim(cpme_variant),identity, &
+      model_fingerprint(trim(output_dir)//'/ENSEMBLE'),model_fingerprint(trim(output_dir)//'/ENERGIES'), &
+      npos_val,lev,n_prod,temperature,random_energy,sem_vals(1)
     close(unit_out)
 
     ! === Output files summary ===
@@ -842,6 +1026,21 @@ contains
     deallocate(unique_subsets, degeneracy, unique_low, unique_high, unique_e)
     deallocate(visit_count)
   end subroutine run_mc
+
+  subroutine record_environments(step,nprod,sites,environments,spin)
+    integer, intent(in) :: step,nprod,sites(:)
+    type(environment_observer), allocatable, intent(inout) :: environments(:)
+    integer, allocatable, intent(inout) :: spin(:)
+    integer :: p
+    if (.not. allocated(environments)) return
+    if (.not. environments(1)%due(step,nprod)) return
+    spin = 1
+    spin(sites) = -1
+    do p = 1,size(environments)
+      call environments(p)%add(spin)
+    end do
+  end subroutine
+
 
   ! =========================================================================
   !  MC helpers

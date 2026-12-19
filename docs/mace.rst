@@ -3,12 +3,13 @@
 Machine-learning potentials (sod_mace)
 ======================================
 
-``sod_mace.py`` evaluates `MACE <https://github.com/ACEsuit/mace>`_
+``mace/run.py`` evaluates `MACE <https://github.com/ACEsuit/mace>`_
 machine-learning-potential energies over the configurations of a level, and
-optionally relaxes them at fixed cell.  It is the MLIP counterpart of the
-``sod_*_ener.sh`` energy collectors: it walks the ``cYY/`` directories and
-writes ``nXX/ENERGIES`` in the same two-column format, so ``sod_stat.sh``
-consumes the result unchanged.
+optionally relaxes them at fixed cell.  Where the ``sod_*_ener.sh`` collectors
+harvest output a calculator has already produced, this tool *is* the calculator
+— hence ``_run`` rather than ``_ener`` in its name.  It walks the ``cYY/``
+directories and writes ``nXX/ENERGIES`` in the same two-column format as the
+collectors, so ``sod_stat.sh`` consumes the result unchanged.
 
 Like those collectors it performs **no** statistical mechanics and does not read
 ``ENSEMBLE`` — degeneracies play no part in computing an energy.  Feed the
@@ -40,12 +41,38 @@ In brief — full instructions and the validated version list are in
    pip install nvalchemi-toolkit ase mace-torch
    pip install cuequivariance-torch cuequivariance-ops-torch-cu13   # optional
 
+From Python
+-----------
+
+``sod_mace_run.sh`` is a command-line skin (``pysod/cli/mace_run.py``) over one
+importable workflow:
+
+.. code-block:: python
+
+   from pysod.mace import run
+
+   results = run.evaluate("/path/to/SODPROJECT",
+                          options=run.RunOptions(relax=True, device="cpu"))
+   results.levels[0].energies      # {configuration index: energy in eV}
+   results.computed, results.resumed
+
+``RunOptions`` holds everything that changes what a run computes or writes; the
+command line and the settings file are two ways of filling it in, and a Python
+caller fills it in directly.  Nothing is read from
+``mace_run_settings.yaml`` behind a notebook's back.
+
+One thing the workflow deliberately does not do is re-execute the interpreter to
+put the cu13 CUDA libraries on ``LD_LIBRARY_PATH``.  That is something only a
+program may do — it would take a notebook's kernel with it — so it stays in the
+command-line skin, and a Python caller that needs cuEquivariance sets the
+variable before importing torch.
+
 Usage
 -----
 
 .. code-block:: bash
 
-   sod_mace.sh [nXX] [options]
+   sod_mace_run.sh [nXX] [options]
 
 As with the other post-processing tools, run it from the main problem directory
 to process every ``nXX/`` in sequence, or from a single ``nXX/`` to process that
@@ -66,7 +93,7 @@ Settings file
 -------------
 
 Rather than passing options on the command line every time, put them in a
-``mace_settings.yaml`` file.  A copy in ``nXX/`` takes priority over one in the
+``mace_run_settings.yaml`` file.  A copy in ``nXX/`` takes priority over one in the
 main problem directory, following the same rule as ``INSQS``; options given on
 the command line override the file.
 
@@ -167,7 +194,7 @@ using the stress MACE computes by strain autograd:
 
 .. code-block:: bash
 
-   sod_mace.sh -relax -relaxcell -lattice cub
+   sod_mace_run.sh -relax -relaxcell -lattice cub
 
 Convergence requires **both** the maximum atomic force and the maximum force on
 the cell to fall below ``-fmax``, both in eV/Å.  The cell force comes from the
@@ -182,7 +209,7 @@ H = E + P V rather than the energy:
 
 .. code-block:: bash
 
-   sod_mace.sh -relax -relaxcell -pressure 5
+   sod_mace_run.sh -relax -relaxcell -pressure 5
 
 ``ENERGIES`` always contains the final internal energy ``E`` in eV, matching the
 convention used by the VASP and GULP extraction scripts.  For a nonzero target
@@ -243,6 +270,13 @@ results, including a CPME calibration subset, may still produce a valid indexed
 ``ENERGIES`` file, but cannot produce an unambiguous ``CELL``; the tool warns
 and skips it.
 
+To average the cells over the ensemble, ``sod_cell2data.sh`` converts each
+level's ``CELL`` into the ``DATA`` file ``sod_stat.sh`` reads; see
+:ref:`the DATA file <data-file>`.  Adding ``-lattice`` to a run whose
+configurations are all finished already costs nothing: the cells are read back
+from the relaxed structures, so ``CELL`` is written without recomputing
+anything.
+
 Batch scheduling during relaxation
 ----------------------------------
 
@@ -284,30 +318,44 @@ Output
 ------
 
 ``nXX/ENERGIES`` — two-column ``m  E`` in eV, with a comment line recording the
-model and backend:
+model and backend. The structure hashes are abbreviated here.
 
 .. code-block:: text
 
    # MACE medium-0b2, cuEq, float32, single-point
+   # resume: {"format": "cif", "mode": "single-point", "model": "medium-0b2", "structure": "configuration.cif", "version": 2, "inputs": {"1": "...", "2": "..."}}
    1  -372.6918334961
    2  -372.7885131836
 
+The second comment line is what lets an interrupted run be continued — see
+`Resuming an interrupted run`_ below.  Both lines are comments, and
+``read_energies_file`` in ``src/ensemble_io.f90`` skips every line beginning
+with ``#``, so ``statsod`` reads the file exactly as it always did.
+
 .. warning::
 
-   Existing MACE result files are **not** overwritten unless ``-force`` is
-   given.  This includes ``ENERGIES``, ``ENTHALPIES``,
+   Existing MACE result files from a **different** calculation are **not**
+   overwritten unless ``-force`` is given.  This includes ``ENERGIES``, ``ENTHALPIES``,
    ``MACE_RELAXATION.dat``, ``CELL`` when requested, and
    ``cYY/relaxed.cif`` or ``cYY/relaxed_POSCAR``.  Unlike the
    ``sod_*_ener.sh`` collectors, which regenerate their output from calculator
    files still on disk, replacing DFT or previous MLIP results may not be
    recoverable.
 
-   A rerun narrower than the one before it is refused for the same reason: the
+   A rerun narrower than the one before it is refused for the same reason,
+   *when it is going to rewrite the energies those summaries belong to*: the
    level summaries ``ENTHALPIES``, ``MACE_RELAXATION.dat`` and ``CELL`` pair
    with the ``ENERGIES`` of the run that wrote them, so one left behind by a
    wider run would be read as belonging to this one.  ``-force`` removes them.
    Relaxed structures are never removed this way -- they are inputs for later
    work rather than a summary of one run.
+
+   On a level that is **finished**, with every configuration already done,
+   there is nothing to rewrite and therefore nothing that can go stale: the
+   summaries were derived from the very relaxed structures those energies came
+   from.  Such a rerun is allowed and changes nothing, so
+   ``sod_mace_run.sh -relax -relaxcell -lattice cub`` followed by
+   ``sod_mace_run.sh -relax -relaxcell`` is not an error.
 
 With ``-relax``, each configuration additionally gets ``cYY/relaxed.cif`` (or
 ``relaxed_POSCAR`` for VASP input) alongside its input file, and the level gets
@@ -320,6 +368,86 @@ a summary table:
 
 ``ENERGIES`` then holds the relaxed energies.  Input structure files are never
 modified, so a second run cannot silently relax an already-relaxed geometry.
+
+Resuming an interrupted run
+---------------------------
+
+A level can be thousands of relaxations, and a job that dies at 6000 of 10000
+should not start again from zero.  So a rerun does not repeat what is already
+there: an existing ``ENERGIES`` written by a run with the *same* settings is
+continued, and only the configurations it does not already hold are computed.
+
+That works **inside** a run as well as between runs, because results are
+written as they finish rather than at the end.  Each relaxed structure is
+written the moment its configuration leaves the batch, and ``ENERGIES``, the
+relaxation table and ``ENTHALPIES`` are rewritten every 30 seconds with
+everything finished so far — together, because a configuration counts as done
+only when it has all of them.  So a run killed part way is resumed from its
+last flush, and a long level reports progress instead of looking wedged::
+
+   $ sod_mace_run.sh -relax -relaxcell -lattice cub
+   n16/
+     4222 configurations read from n16/c*/configuration.cif
+     496/4222 relaxed (12%), 2.3 min elapsed, ~16.9 min left at this rate
+     992/4222 relaxed (24%), 4.5 min elapsed, ~14.2 min left at this rate
+
+``CELL`` is the exception and is still written once, at the end: its rows are
+positional, so a partial one cannot be written at all.
+
+The cost is small enough to ignore -- each flush rewrites ``ENERGIES`` and the
+relaxation table whole, 12 ms at ``example02/n16``'s 4222 configurations, and
+the 30-second timer means the number of flushes is set by the clock rather than
+by the size of the level: 0.04% of that run.  Flushing per configuration
+instead would have grown as the square of the level size.  Each flush renames a
+temporary file into place, so a process that dies during one leaves the previous
+file intact rather than a truncated one.
+
+New runs store SHA-256 hashes of each input structure and any local checkpoint
+in the ``# resume:`` comment. Changing a file in place invalidates reuse of the
+level. Older energy files without these hashes remain usable for analysis.
+To replace them, back up the results you want to keep and use ``-force``.
+
+What makes that safe is the ``# resume:`` record the file carries.  It names
+what the numbers were computed with — the model, the structure file, whether the
+run was single-point, fixed-cell or variable-cell, and the ``-fmax``,
+``-maxsteps`` and ``-pressure`` that defined the relaxation.  A file whose
+record does not match this run is a different calculation and is refused exactly
+as before, because relaxed energies at one ``-fmax`` must never be mixed into a
+run at another.  A file with no record at all — written before this existed, or
+by something else — is refused too, rather than continued on a guess.
+
+Three options are deliberately *not* part of that comparison, since they change
+how a result is reached or which files exist rather than what was asked for:
+
+``-batch``, ``-batchmode``, ``-device``, ``-cueq``
+    scheduling and kernel choices.  They move a result in the last bits of a
+    float, which is the same reproducibility limit documented for this stack;
+    they do not change the calculation.  The header line above the record still
+    names the backend and the batching, so what a number was computed with is
+    recorded whether or not it decides anything.
+``-writerelaxed``, ``-lattice``
+    these change which files a run owes, which is checked directly and exactly
+    instead: see below.
+
+**A configuration counts as done only when everything this run owes it is
+already there** — its energy, its ``MACE_RELAXATION.dat`` row, its relaxed
+structure under ``-writerelaxed yes``, its enthalpy under pressure, and a usable
+cell when ``-lattice`` asks for one.  Anything less and it is simply recomputed:
+half a configuration's results are worth nothing, and discovering that at the
+end of a long run is worse than paying for it at the start.  A variable-cell run
+under ``-writerelaxed no`` therefore cannot resume a ``-lattice`` request at
+all, because nothing on disk records the relaxed cell.
+
+``-force`` recomputes everything and replaces the results, as it always has.
+
+.. code-block:: text
+
+   $ sod_mace_run.sh -relax
+   n04/
+     71 configurations read from n04/c*/configuration.cif
+     resuming n04/ENERGIES: 58 of 71 configurations already done
+     13/13 converged (fmax 0.05 eV/A)
+     wrote n04/ENERGIES (71 energies)
 
 Very large levels
 -----------------
@@ -339,7 +467,7 @@ structure:
 
 .. code-block:: bash
 
-   sod_mace.sh -relax -writerelaxed no
+   sod_mace_run.sh -relax -writerelaxed no
 
 The relaxation itself is unchanged -- same trajectories, same step counts, same
 energies -- so this is a storage decision, not a physics one.  It is **not**
@@ -373,8 +501,8 @@ written with ``FILER = 0``, so each of the 71 configurations carries a
 .. code-block:: bash
 
    cd examples/example01/FILER0_mace/n04
-   sod_mace.sh -batch 16
-   sod_mace.sh -relax -force
+   sod_mace_run.sh -batch 16
+   sod_mace_run.sh -relax -force
 
 Performance
 -----------

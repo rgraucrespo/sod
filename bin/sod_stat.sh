@@ -6,6 +6,17 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export PATH="${SCRIPT_DIR}:${PATH}"
 . "${SCRIPT_DIR}/sod_common.sh"
 
+sod_show_help "$@" <<'HELP' && exit 0
+Usage: sod_stat.sh
+
+Run from an ensemble directory to analyse that ensemble, or from SODPROJECT
+to process the composition levels. Reads ENSEMBLE and ENERGIES plus optional
+TEMPERATURES, DATA, SPECTRA and XSPEC. Writes probabilities.dat and
+thermodynamics.dat, plus averages when the corresponding inputs are present.
+HELP
+sod_require_no_arguments "$@" || exit 1
+
+
 SODPROJECT="$(sod_find_project_root "$PWD" || true)"
 LEVEL_NAME=""
 if [ -n "$SODPROJECT" ]; then
@@ -14,13 +25,18 @@ fi
 
 if [ -f ENSEMBLE ]; then
   # Called from a directory with ENSEMBLE (nXX/, nXX/CPMEx/, etc.)
+  sod_check_energy_inputs "$SODPROJECT" "$PWD" || exit 1
   statsod || { echo "Error: statsod failed"; exit 1; }
 elif [ -n "$SODPROJECT" ] && [ -n "$LEVEL_NAME" ] && [ -f "$SODPROJECT/$LEVEL_NAME/ENSEMBLE" ]; then
   # Called from below an nXX/ level, but not from the ENSEMBLE-bearing directory.
+  sod_check_energy_inputs "$SODPROJECT" "$SODPROJECT/$LEVEL_NAME" || exit 1
   (cd "$SODPROJECT/$LEVEL_NAME" && statsod) || { echo "Error: statsod failed in ${LEVEL_NAME}"; exit 1; }
 elif [ -n "$SODPROJECT" ] && [ -z "$LEVEL_NAME" ] && ls -d "$SODPROJECT"/n[0-9]*/ 2>/dev/null | grep -q .; then
   # Called from SODPROJECT/: run statsod in each nXX/ folder
   cd "$SODPROJECT" || exit 1
+  for ndir in n*/; do
+    sod_check_energy_inputs "$SODPROJECT" "$SODPROJECT/$ndir" || exit 1
+  done
   first=1
   for ndir in $(ls -d n*/ 2>/dev/null | sort); do
     echo " > Running statsod in ${ndir}..."

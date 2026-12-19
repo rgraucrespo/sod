@@ -5,16 +5,24 @@
 SOD_BIN=$(cd "$(dirname "$0")" && pwd)
 . "${SOD_BIN}/sod_common.sh"
 
+sod_show_help "$@" <<'HELP' && exit 0
+Usage: sod_sqs.sh
+
+Run from SODPROJECT, a composition directory or a sampled ensemble folder.
+Reads ENSEMBLE and INSQS, with SODPROJECT/INSQS as the fallback. Writes OUTSQS
+and SQS_CORRELATIONS beside the ensemble. Use sod_gener.sh -choose bestSQS
+in that directory to generate the top-ranked configuration.
+HELP
+sod_require_no_arguments "$@" || exit 1
+
+
 SODPROJECT="$(sod_require_project_root "$PWD")" || exit 1
 LAUNCH_DIR="$(cd "$PWD" && pwd -P)"
 LEVEL_NAME="$(sod_find_enclosing_level_name "$SODPROJECT" "$LAUNCH_DIR" || true)"
 cd "$SODPROJECT" || exit 1
 
 check_sodproject() {
-  if [ ! -f EQMATRIX ]; then
-    echo "Error: EQMATRIX not found in $(pwd). Run combsod first."
-    exit 1
-  fi
+  sod_ensure_symmetry "$SODPROJECT" || exit 1
 }
 
 # A sweep that scores nothing is an error, not a quiet success: the usual cause
@@ -74,6 +82,7 @@ elif [ -n "$LEVEL_NAME" ]; then
   # Called from inside nXX/ or one of its subdirectories (e.g. nXX/random/).
   # Pass the path relative to SODPROJECT/ so sqssod reads ENSEMBLE and INSQS from there.
   ENSEMBLE_SUBDIR="${LAUNCH_DIR#$SODPROJECT/}"
+  check_sodproject
   for f in EQMATRIX supercell.cif INSOD; do
     if [ ! -f "$f" ]; then
       echo "Error: $f not found in SODPROJECT/."

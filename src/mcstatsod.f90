@@ -1,361 +1,193 @@
-!*******************************************************************************
-!    mcstatsod — Thermodynamic integration over MC temperatures.
-!
-!    Reads E_ave(T) from MCT_TTTK/CPMEx/ENSEMBLE + MCT_TTTK/CPMEx/ENERGIES for each
-!    temperature in ../TEMPERATURES (CPMEx is read from cpme.model).
-!    Uses the Gibbs-Helmholtz relation d(βF)/dβ = U(β) with
-!    the infinite-temperature reference F(T→∞) = −kBT ln Ω_total, where
-!    Ω_total = C(npos, lev) is the total number of configurations (binomial).
-!
-!    βF(β) = −ln(Ω_total) + ∫₀^β U(β') dβ'
-!
-!    The integral is evaluated by trapezoidal rule over the sampled temperatures.
-!    The tail from β=0 to the highest sampled β is handled by linear extrapolation
-!    of U(β) to β=0.
-!
-!    Run from nXX/ (where the MCT_*K/ directories and cpme.model reside).
-!    Output: thermodynamics.dat  (same format as statsod)
-!
-!    Part of the SOD package (v0.91) — GNU GPL v3+.
-!*******************************************************************************
-
+! Thermodynamic integration of CE and CPME temperature ladders.
+! Part of the SOD package — GNU GPL v3+.
 program mcstatsod
-  use iso_fortran_env, only: real64, error_unit
-  use ensemble_io,     only: read_energies_file
-  use cpmemod,          only: cpme_variant_dir_from_model
+  use iso_fortran_env, only: real64,int64,error_unit,iostat_end
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+  use ensemble_io, only: read_energies_file
+  use mc_temperatures, only: read_mc_temperatures
+  use mc_integration, only: integrate_mc_ladder
+  use ce_mcstat, only: integrate_ce_ladder,integrate_ce_coupling,find_ce_peaks
+  use ce_coupling_io, only: optional_real_text
+  use cpmemod, only: cpme_variant_dir_from_model
+  use model_identity, only: model_fingerprint
   implicit none
 
-  integer,      parameter :: ntempmax  = 1000
-  integer,      parameter :: nconfmax  = 2000000
-  real(real64), parameter :: kB        = 8.617333262e-5_real64  ! eV/K
+  real(real64), parameter :: kb = 8.617333262e-5_real64
+  character(5), parameter :: variants(3) = ['CPME0','CPME1','CPMEh']
+  character(32) :: mode,variant,dirname,label
+  character(16) :: identity
+  character(128) :: composition
+  character(24) :: errors(3)
+  logical :: ok,exists
+  integer :: n,i,npos,lev,unit_out,diag
+  real(real64), allocatable :: temp(:),u(:),sem(:),beta(:),delta(:),trap(:),f(:),s(:),error_f(:),error_s(:)
+  real(real64) :: u_inf,ln_omega,s_inf
 
-  ! --- Temperatures ---
-  real(real64) :: temp_raw(ntempmax)
-  integer      :: n_temp, i_temp, ios
+  write (*, '(A)') "SOD (Site-Occupancy Disorder) version 0.93 - mcstatsod"
 
-  ! --- Per-temperature E_ave (same order as TEMPERATURES) ---
-  real(real64) :: e_ave_raw(ntempmax)
-
-  ! --- Geometry from first ENSEMBLE ---
-  integer :: npos, lev, mm, mm_check, auxm, omega_m
-  real(real64) :: ln_omega    ! ln(C(npos, lev)) — the infinite-T entropy / kB
-
-  ! --- Working arrays ---
-  real(real64), allocatable :: ene(:)
-  integer,      allocatable :: omega(:)
-  real(real64) :: sum_omega_r, sum_oe
-  logical :: got_geometry
-
-  ! --- TI (sorted arrays, decreasing T / increasing beta) ---
-  integer      :: n_ti                   ! = n_temp, after filtering
-  real(real64) :: t_sort(ntempmax)       ! sorted temperatures, decreasing
-  real(real64) :: u_sort(ntempmax)       ! U(T) correspondingly sorted
-  real(real64) :: beta_sort(ntempmax)    ! 1/(kB*T)
-  real(real64) :: integral(ntempmax)     ! cumulative ∫₀^β U dβ'
-  real(real64) :: f_out(ntempmax)        ! F(T)
-  real(real64) :: s_out(ntempmax)        ! S(T)
-  real(real64) :: u_inf                  ! extrapolated U at β=0
-  real(real64) :: s_inf                  ! kB * ln_omega
-  real(real64) :: slope, tail
-
-  ! --- I/O ---
-  integer :: unit_temps, unit_ensemble, unit_out
-  integer :: n_missing
-  logical :: ene_ok
-  character(len=32)  :: txx, cpme_variant
-  logical            :: variant_ok
-  character(len=256) :: ensemble_path, energies_path
-  character(len=256) :: ensemble_line
-  integer :: k, m, j, kpos_mc, kpos2_mc
-
-  write (*, '(A)') "SOD (Site-Occupancy Disorder) version 0.92 - mcstatsod"
-
-  ! -----------------------------------------------------------------------
-  ! 0. Resolve the CPME variant subdirectory (sampling method first, Hamiltonian
-  !    variant second: MCT_*K/CPMEx/).  cpme.model lives in the main problem
-  !    directory (../ from here) and is optional: when absent, mcsod builds the
-  !    Hamiltonian directly from reference ENERGIES and defaults to CPMEh, so we
-  !    default to CPMEh here too for consistency.
-  ! -----------------------------------------------------------------------
-  call cpme_variant_dir_from_model('../cpme.model', cpme_variant, variant_ok)
-  if (variant_ok) then
-    write(*, '(A,A)') '  CPME variant (from ../cpme.model): ', trim(cpme_variant)
-  else
-    cpme_variant = 'CPMEh'
-    write(*, '(A)') '  No readable ../cpme.model; defaulting to CPME variant CPMEh.'
+  if (command_argument_count() > 0) then
+    call get_command_argument(1,mode)
+    if (command_argument_count() /= 1) error stop 'Unexpected Monte Carlo statistics mode'
+    select case (mode)
+    case ('CE')
+      call integrate_ce_ladder()
+    case ('CE_LAMBDA')
+      call integrate_ce_coupling()
+    case ('CE_CRITICAL')
+      call find_ce_peaks()
+    case default
+      error stop 'Unexpected Monte Carlo statistics mode'
+    end select
+    stop
   end if
 
-  ! -----------------------------------------------------------------------
-  ! 1. Read TEMPERATURES
-  ! -----------------------------------------------------------------------
-  open(newunit=unit_temps, file='../TEMPERATURES', status='old', action='read', iostat=ios)
-  if (ios /= 0) then
-    write(error_unit,'(A)') ' Error: ../TEMPERATURES file not found.'
-    stop 1
-  end if
-  n_temp = 0
-  do
-    read(unit_temps, *, iostat=ios) temp_raw(n_temp + 1)
-    if (ios /= 0) exit
-    if (temp_raw(n_temp + 1) <= 0.0_real64) then
-      write(error_unit,'(A,F12.4)') &
-        ' Error: non-positive temperature in TEMPERATURES: ', temp_raw(n_temp + 1)
-      stop 1
-    end if
-    n_temp = n_temp + 1
-    if (n_temp >= ntempmax) then
-      write(error_unit,'(A)') ' Error: too many temperatures (increase ntempmax).'
-      stop 1
-    end if
-  end do
-  close(unit_temps)
-
-  if (n_temp < 2) then
-    write(error_unit,'(A)') ' Error: at least 2 temperatures are required for thermodynamic integration.'
-    stop 1
+  call read_mc_temperatures('../TEMPERATURES',temp)
+  n = size(temp)
+  if (n < 2) error stop 'Thermodynamic integration requires at least two temperatures'
+  call cpme_variant_dir_from_model('../cpme.model',variant,ok)
+  if (.not. ok) then
+    inquire(file='../cpme.model',exist=exists)
+    if (exists) error stop 'Invalid variant in ../cpme.model'
+    variant = ''
+    write(dirname,'(a,i0,a)') 'MCT_',int(temp(1)),'K/'
+    do i = 1,size(variants)
+      inquire(file=trim(dirname)//variants(i)//'/OUTMC',exist=exists)
+      if (.not. exists) cycle
+      if (variant /= '') error stop 'Multiple CPME variants found. Select one in ../cpme.model'
+      variant = variants(i)
+    end do
+    if (variant == '') error stop 'No CPME OUTMC found. Rerun sod_mc.sh'
   end if
 
-  write(*, '(A,I0,A)') '  Found ', n_temp, ' temperatures in ../TEMPERATURES.'
+  allocate(u(n),sem(n),beta(0:n),delta(0:n),trap(n),f(n),s(n),error_f(n),error_s(n))
+  do i = 1,n
+    write(dirname,'(a,i0,a)') 'MCT_',int(temp(i)),'K/'//trim(variant)//'/'
+    call read_point(trim(dirname),i)
+  end do
+  ln_omega = log_gamma(real(npos,real64)+1) - log_gamma(real(lev,real64)+1) &
+           - log_gamma(real(npos-lev,real64)+1)
+  s_inf = kb*ln_omega
+  beta(0) = 0
+  beta(1:) = 1/(kb*temp)
+  if (.not. all(ieee_is_finite(beta)) .or. any(beta(1:) <= beta(:n-1))) error stop 'Invalid inverse temperature grid'
+  delta(0) = 0
+  delta(1:) = u-u_inf
+  call integrate_mc_ladder(temp,beta,delta,sem,f,s,trap,error_f,error_s)
+  f = f + (u_inf-ln_omega/beta(1:))
+  trap = trap + (u_inf-ln_omega/beta(1:))
+  s = s + s_inf
+  if (.not. all(ieee_is_finite([f,s,trap,error_f,error_s]))) error stop 'Non-finite CPME integration result'
 
-  ! -----------------------------------------------------------------------
-  ! 2. Read TXX/CPMEx/ENSEMBLE + TXX/CPMEx/ENERGIES for each temperature → E_ave(T)
-  ! -----------------------------------------------------------------------
-  got_geometry = .false.
-  npos = 0; lev = 0
+  open(newunit=diag,file='thermodynamics_cpme.dat',status='replace',action='write')
+  write(diag,'(a)') '# T_K F_trap_eV F_quadrature_eV SEM_U_eV SEM_F_eV SEM_S_eV_per_K'
+  do i = n,1,-1
+    call optional_real_text(sem(i),errors(1))
+    call optional_real_text(error_f(i),errors(2))
+    call optional_real_text(error_s(i),errors(3))
+    write(diag,'(3(es25.16e3,1x),3(a,1x))') temp(i),trap(i),f(i)-trap(i),errors
+  end do
+  close(diag)
 
-  allocate(omega(nconfmax), ene(nconfmax))
-
-  do i_temp = 1, n_temp
-    call format_metropolis_directory(temp_raw(i_temp), txx)
-    ensemble_path = trim(txx)//'/'//trim(cpme_variant)//'/ENSEMBLE'
-    energies_path = trim(txx)//'/'//trim(cpme_variant)//'/ENERGIES'
-
-    open(newunit=unit_ensemble, file=trim(ensemble_path), status='old', action='read', iostat=ios)
-    if (ios /= 0) then
-      write(error_unit,'(A,A)') ' Error: cannot open ', trim(ensemble_path)
-      stop 1
+  open(newunit=unit_out,file='thermodynamics.dat',status='replace',action='write')
+  write(unit_out,'(a)') '# mcstatsod: thermodynamic integration over MC temperatures'
+  write(unit_out,'(a,i0,a,i0,a,es12.4)') '# System: ',lev,' subs in ',npos,' sites;  ln(Omega) = ',ln_omega
+  write(unit_out,'(a)') '# F and S from Gibbs-Helmholtz TI with T=inf reference; U from MC trajectory averages'
+  write(unit_out,'(a)') '      T/K            E/eV            F/eV         S/(eV/K)'
+  do i = n,1,-1
+    if (temp(i) == anint(temp(i)*10)/10) then
+      write(label,'(f13.1)') temp(i)
+    else
+      write(label,'(es25.16e3)') temp(i)
     end if
-
-    ! Read first non-blank line: v3 header "... ensemble ...: nic configurations"
-    do
-      read(unit_ensemble, '(A)', iostat=ios) ensemble_line
-      if (ios /= 0) then
-        write(error_unit,'(A,A)') ' Error: unexpected end of file in ', trim(ensemble_path)
-        stop 1
-      end if
-      if (len_trim(ensemble_line) > 0) exit
-    end do
-
-    if (index(ensemble_line, 'configurations') == 0 .or. ensemble_line(1:1) == '#') then
-      write(error_unit,'(A,A,A)') ' Error: ', trim(ensemble_path), ' is not a version 3 ENSEMBLE.'
-      write(error_unit,'(A)')     '        Version 2 ENSEMBLE files are no longer supported;'
-      write(error_unit,'(A)')     '        regenerate the level with sod_comb.sh or sod_mc.sh.'
-      stop 1
-    end if
-
-    ! v3: first line is "Metropolis ensemble (T K): nic configurations"
-    kpos_mc  = index(ensemble_line, ':', back=.true.)
-    kpos2_mc = index(ensemble_line, 'configurations')
-    if (kpos_mc > 0 .and. kpos2_mc > kpos_mc) then
-      read(ensemble_line(kpos_mc+1:kpos2_mc-1), *, iostat=ios) mm
-      if (ios /= 0 .or. mm <= 0 .or. mm > nconfmax) then
-        write(error_unit,'(A,A)') ' Error: invalid configuration count in ', trim(ensemble_path)
-        stop 1
-      end if
-    end if
-    ! Read target line(s) and column-header comment; extract lev and npos
-    do
-      read(unit_ensemble, '(A)', iostat=ios) ensemble_line
-      if (ios /= 0) exit
-      if (len_trim(ensemble_line) == 0) cycle
-      if (ensemble_line(1:1) == '#') exit  ! column-header comment — at first data row
-      if (index(ensemble_line, 'sites') > 0 .and. index(ensemble_line, '->') > 0) then
-        if (.not. got_geometry) then
-          read(ensemble_line, *, iostat=ios) npos
-          kpos_mc = index(ensemble_line, '->')
-          read(ensemble_line(kpos_mc+2:), *, iostat=ios) lev
-          got_geometry = .true.
-          ln_omega = log_gamma(real(npos + 1, real64)) &
-                   - log_gamma(real(lev + 1, real64)) &
-                   - log_gamma(real(npos - lev + 1, real64))
-          write(*, '(A,I0,A,I0,A)') '  System: ', lev, ' substitutions in ', npos, ' sites'
-          write(*, '(A,ES14.6)') '  ln(Omega_total) = ln(C(npos,lev)) = ', ln_omega
-        else
-          read(ensemble_line, *, iostat=ios) npos; read(ensemble_line(index(ensemble_line,'->')+2:), *, iostat=ios) mm_check
-          if (mm_check /= lev) write(error_unit,'(A,A)') &
-            ' Warning: substitution level mismatch in ', trim(ensemble_path)
-        end if
-      end if
-    end do
-
-    ! Read omega values (index, omega, site_indices — skip site indices via list-directed I/O)
-    do m = 1, mm
-      read(unit_ensemble, *, iostat=ios) auxm, omega_m
-      if (ios /= 0) then
-        write(error_unit,'(A,I0,A,A)') ' Error: could not read config ', m, ' from ', trim(ensemble_path)
-        stop 1
-      end if
-      omega(m) = omega_m
-    end do
-    close(unit_ensemble)
-
-    ! Read energies
-    call read_energies_file(trim(energies_path), mm, ene, ene_ok, n_missing)
-    if (.not. ene_ok) then
-      write(error_unit,'(A,A)') ' Error: could not open or read ', trim(energies_path)
-      stop 1
-    end if
-    if (n_missing > 0) then
-      write(error_unit,'(A,I0,A,A)') ' Error: missing energies for ', n_missing, &
-        ' configuration(s) in ', trim(energies_path)
-      stop 1
-    end if
-
-    ! Compute E_ave = sum(omega * E) / sum(omega)
-    sum_omega_r = 0.0_real64
-    sum_oe      = 0.0_real64
-    do m = 1, mm
-      sum_omega_r = sum_omega_r + real(omega(m), real64)
-      sum_oe      = sum_oe      + real(omega(m), real64) * ene(m)
-    end do
-    if (sum_omega_r <= 0.0_real64) then
-      write(error_unit,'(A,A)') ' Error: zero total omega in ', trim(ensemble_path)
-      stop 1
-    end if
-    e_ave_raw(i_temp) = sum_oe / sum_omega_r
-
-    write(*, '(A,A,A,F10.2,A,F16.8,A)') &
-      '  ', trim(txx), ':  T = ', temp_raw(i_temp), ' K,  E_ave = ', e_ave_raw(i_temp), ' eV'
+    write(unit_out,'(a,2x,2(f14.6,2x),es14.6)') trim(label),u(i),f(i),s(i)
   end do
-
-  deallocate(omega, ene)
-  write(*, *)
-
-  ! -----------------------------------------------------------------------
-  ! 3. Sort temperatures descending (ascending beta) for integration
-  ! -----------------------------------------------------------------------
-  ! Copy to working arrays
-  n_ti = n_temp
-  do k = 1, n_ti
-    t_sort(k) = temp_raw(k)
-    u_sort(k) = e_ave_raw(k)
-  end do
-
-  ! Insertion sort: decreasing T
-  do k = 2, n_ti
-    j = k
-    do while (j > 1 .and. t_sort(j) > t_sort(j-1))
-      call swap_r(t_sort(j), t_sort(j-1))
-      call swap_r(u_sort(j), u_sort(j-1))
-      j = j - 1
-    end do
-  end do
-
-  ! Compute beta values
-  do k = 1, n_ti
-    beta_sort(k) = 1.0_real64 / (kB * t_sort(k))
-  end do
-
-  ! Sanity: beta must be strictly increasing
-  do k = 2, n_ti
-    if (beta_sort(k) <= beta_sort(k-1)) then
-      write(error_unit,'(A,I0,A,F10.2,A,F10.2)') &
-        ' Warning: non-monotonic temperatures after sorting at k=', k, &
-        ': T=', t_sort(k), ' and T=', t_sort(k-1)
-    end if
-  end do
-
-  ! -----------------------------------------------------------------------
-  ! 4. Thermodynamic integration
-  !    d(βF)/dβ = U(β)  →  βF(β) = -ln(Ω) + ∫₀^β U(β') dβ'
-  ! -----------------------------------------------------------------------
-
-  ! High-T extrapolation of U to β=0 using linear fit from two highest-T points
-  if (n_ti >= 2) then
-    slope = (u_sort(2) - u_sort(1)) / (beta_sort(2) - beta_sort(1))
-    u_inf = u_sort(1) - slope * beta_sort(1)
-  else
-    u_inf = u_sort(1)
-  end if
-
-  s_inf = kB * ln_omega
-
-  write(*, '(A)') ' --- Thermodynamic integration parameters -----------------------------------'
-  write(*, '(A,ES14.6)') '  ln(Omega_total)   = ', ln_omega
-  write(*, '(A,ES14.6)') '  S(T=inf)/kB       = ', ln_omega
-  write(*, '(A,F16.8,A)') '  U(T→∞) extrap.   = ', u_inf, ' eV  (linear extrapolation)'
-  write(*, '(A,F10.2,A)') '  Highest sampled T = ', t_sort(1), ' K'
-  write(*, '(A,F10.2,A)') '  Lowest  sampled T = ', t_sort(n_ti), ' K'
-  if (n_ti < 4) then
-    write(*, '(A)') '  Warning: fewer than 4 temperatures; TI accuracy may be limited.'
-  end if
-  write(*, '(A)') ' ---------------------------------------------------------------------------'
-  write(*, *)
-
-  ! Tail integral: trapezoidal from (beta=0, U_inf) to (beta_sort(1), u_sort(1))
-  tail = 0.5_real64 * (u_inf + u_sort(1)) * beta_sort(1)
-  integral(1) = tail
-
-  ! Cumulative trapezoidal sum from k=1 outward
-  do k = 2, n_ti
-    integral(k) = integral(k-1) + &
-      0.5_real64 * (u_sort(k-1) + u_sort(k)) * (beta_sort(k) - beta_sort(k-1))
-  end do
-
-  ! F and S at each sampled temperature
-  do k = 1, n_ti
-    f_out(k) = (-ln_omega + integral(k)) / beta_sort(k)   ! kB*T * (...)
-    s_out(k) = (u_sort(k) - f_out(k)) / t_sort(k)
-  end do
-
-  ! -----------------------------------------------------------------------
-  ! 5. Write thermodynamics.dat
-  ! -----------------------------------------------------------------------
-  open(newunit=unit_out, file='thermodynamics.dat', status='replace', action='write')
-
-  write(unit_out,'(A)') &
-    '# mcstatsod: thermodynamic integration over MC temperatures'
-  write(unit_out,'(A,I0,A,I0,A,ES12.4)') &
-    '# System: ', lev, ' subs in ', npos, ' sites;  ln(Omega) = ', ln_omega
-  write(unit_out,'(A)') &
-    '# F and S from Gibbs-Helmholtz TI with T=inf reference; U from MC trajectory averages'
-  write(unit_out,'(A)') &
-    '      T/K            E/eV            F/eV         S/(eV/K)'
-
-  ! Write rows from lowest T to highest T (reverse of sort order) to match statsod convention
-  do k = n_ti, 1, -1
-    write(unit_out, '(F10.1,2X,2(F14.6,2X),ES12.6)') &
-      t_sort(k), u_sort(k), f_out(k), s_out(k)
-  end do
-
-  ! Infinite-temperature limit
-  write(unit_out, '(A10,2X,F14.6,8X,A3,7X,ES12.6)') &
-    'Infinite  ', u_inf, ' - ', s_inf
-
+  write(unit_out,'(a10,2x,f14.6,8x,a3,7x,es14.6)') 'Infinite  ',u_inf,' - ',s_inf
   close(unit_out)
-
-  write(*, '(A)') '  Written: thermodynamics.dat'
-  write(*, *)
-  write(*, '(A)') ' ============================================================================'
-  write(*, '(A)') '  mcstatsod completed.'
-  write(*, '(A)') ' ============================================================================'
-  write(*, *)
+  write(*,'(a)') '  Written thermodynamics.dat and thermodynamics_cpme.dat'
 
 contains
 
-  subroutine format_metropolis_directory(temperature, dirname)
-    real(real64), intent(in) :: temperature
-    character(len=*), intent(out) :: dirname
-    integer :: temp_integer
+  subroutine invalid(path,reason)
+    character(*), intent(in) :: path,reason
+    write(error_unit,'(a)') path//': '//reason//'. Rerun sod_mc.sh'
+    error stop 1
+  end subroutine
 
-    temp_integer = int(temperature)
-    write(dirname, '(A,I0,A)') 'MCT_', temp_integer, 'K'
-  end subroutine format_metropolis_directory
+  subroutine read_point(path,k)
+    character(*), intent(in) :: path
+    integer, intent(in) :: k
+    character(512) :: line
+    character(32) :: tag,choice
+    character(*), parameter :: prefix = 'Metropolis ensemble ('
+    character(16) :: model,ensemble_crc,energy_crc
+    real(real64) :: t,reference
+    real(real64), allocatable :: energies(:)
+    integer :: unit,ios,sites,subs,samples,rows,m,idx,count,missing,pos
+    integer(int64) :: visits
+    logical :: valid
 
-  subroutine swap_r(a, b)
-    real(real64), intent(inout) :: a, b
-    real(real64) :: tmp
-    tmp = a; a = b; b = tmp
-  end subroutine swap_r
+    open(newunit=unit,file=path//'OUTMC',status='old',action='read',iostat=ios)
+    if (ios /= 0) call invalid(path,'Missing OUTMC')
+    do
+      read(unit,'(a)',iostat=ios) line
+      if (ios /= 0) call invalid(path,'Missing CPME integration record in OUTMC')
+      if (index(line,'cpme_ti_v1 ') == 1) exit
+    end do
+    close(unit)
+    if (scan(line,',/*') /= 0) call invalid(path,'Invalid OUTMC fields')
+    read(line,*,iostat=ios) tag,choice,model,ensemble_crc,energy_crc,sites,subs,samples,t,reference,sem(k)
+    if (ios /= 0) call invalid(path,'Invalid OUTMC record')
+    if (verify(model//ensemble_crc//energy_crc,'0123456789ABCDEF') /= 0) call invalid(path,'Invalid fingerprint')
+    if (choice /= variant .or. t /= temp(k)) call invalid(path,'Wrong variant or temperature')
+    if (sites <= 0 .or. subs < 0 .or. subs > sites .or. samples <= 0) call invalid(path,'Invalid counts')
+    if ((samples >= 32 .and. sem(k) < 0) .or. (samples < 32 .and. sem(k) /= -1)) call invalid(path,'Invalid block SEM')
+    if (.not. all(ieee_is_finite([reference,sem(k)]))) call invalid(path,'Invalid energy or SEM')
+    if (k == 1) then
+      identity = model
+      u_inf = reference
+      npos = sites
+      lev = subs
+    end if
+    if (model /= identity .or. reference /= u_inf) call invalid(path,'Inconsistent CPME Hamiltonian')
+    if (sites /= npos .or. subs /= lev) call invalid(path,'Inconsistent composition')
+    if (model_fingerprint(path//'ENSEMBLE') /= ensemble_crc) call invalid(path,'ENSEMBLE differs from OUTMC')
+    if (model_fingerprint(path//'ENERGIES') /= energy_crc) call invalid(path,'ENERGIES differs from OUTMC')
 
+    open(newunit=unit,file=path//'ENSEMBLE',status='old',action='read')
+    read(unit,'(a)',iostat=ios) line
+    pos = index(line,' K):')
+    if (ios /= 0 .or. index(line,prefix) /= 1 .or. pos <= len(prefix)+1) call invalid(path,'Expected Metropolis data')
+    read(line(len(prefix)+1:pos-1),*,iostat=ios) t
+    if (ios /= 0 .or. abs(t-temp(k)) > 0.050001_real64) call invalid(path,'Wrong ENSEMBLE temperature')
+    read(line(pos+4:),*,iostat=ios) rows
+    if (ios /= 0 .or. rows < 1 .or. rows > samples) call invalid(path,'Invalid ENSEMBLE row count')
+    read(line(index(line,'=')+1:),*,iostat=ios) visits
+    if (ios /= 0 .or. visits /= samples) call invalid(path,'Wrong ENSEMBLE sample count')
+    read(unit,'(a)',iostat=ios) line
+    if (k == 1) composition = line
+    if (ios /= 0 .or. line /= composition) call invalid(path,'Inconsistent ENSEMBLE composition')
+    pos = index(line,' sites ->')
+    if (pos == 0) call invalid(path,'Missing substitution target')
+    read(line,*,iostat=ios) sites
+    if (ios /= 0) call invalid(path,'Missing site count')
+    read(line(pos+9:),*,iostat=ios) subs
+    if (ios /= 0 .or. sites /= npos .or. subs /= lev) call invalid(path,'Wrong ENSEMBLE composition')
+    read(unit,'(a)',iostat=ios) line
+    if (ios /= 0 .or. index(line,'# Configuration') /= 1) call invalid(path,'Invalid ENSEMBLE columns')
+    allocate(energies(rows))
+    call read_energies_file(path//'ENERGIES',rows,energies,valid,missing)
+    if (.not. valid .or. missing /= 0) call invalid(path,'Invalid or incomplete ENERGIES')
+    visits = 0
+    u(k) = 0
+    do m = 1,rows
+      read(unit,*,iostat=ios) idx,count
+      if (ios /= 0 .or. idx /= m .or. count <= 0) call invalid(path,'Invalid configuration index or visit count')
+      visits = visits+count
+      u(k) = u(k)+energies(m)*count
+    end do
+    read(unit,'(a)',iostat=ios) line
+    close(unit)
+    if (ios /= iostat_end .or. visits /= samples) call invalid(path,'Inconsistent ENSEMBLE visits')
+    u(k) = u(k)/samples
+  end subroutine
 end program mcstatsod

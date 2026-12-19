@@ -1,0 +1,41 @@
+ Configuration with minimum energy:            1
+ Configuration with maximum energy:            1
+
+Temperature=          0.0000
+         m  omega(m)    Erel(m)/eV              p(m)     p(m)/omega(m)
+         1         8  0.000000E+00   1.00000000E+000   1.25000000E-001
+
+
+Temperature=        300.0000
+         m  omega(m)    Erel(m)/eV              p(m)     p(m)/omega(m)
+         1         8  0.000000E+00   1.00000000E+000   1.25000000E-001
+
+
+Temperature=        600.0000
+         m  omega(m)    Erel(m)/eV              p(m)     p(m)/omega(m)
+         1         8  0.000000E+00   1.00000000E+000   1.25000000E-001
+
+
+Temperature=        900.0000
+         m  omega(m)    Erel(m)/eV              p(m)     p(m)/omega(m)
+         1         8  0.000000E+00   1.00000000E+000   1.25000000E-001
+
+
+Temperature=       1200.0000
+         m  omega(m)    Erel(m)/eV              p(m)     p(m)/omega(m)
+         1         8  0.000000E+00   1.00000000E+000   1.25000000E-001
+
+
+Temperature=       1500.0000
+         m  omega(m)    Erel(m)/eV              p(m)     p(m)/omega(m)
+         1         8  0.000000E+00   1.00000000E+000   1.25000000E-001
+
+
+Temperature=       2000.0000
+         m  omega(m)    Erel(m)/eV              p(m)     p(m)/omega(m)
+         1         8  0.000000E+00   1.00000000E+000   1.25000000E-001
+
+
+ Infinite Temperature Limit
+         m  omega(m)    Erel(m)/eV              p(m)     p(m)/omega(m)
+         1         8  0.000000E+00   1.00000000E+000   1.25000000E-001

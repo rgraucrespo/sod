@@ -119,17 +119,13 @@ Glossary
 
    INMC
       Input file for Metropolis Monte Carlo sampling, placed in
-      :term:`SODPROJECT`.  Specifies: symmetry reduction flag (``0`` off /
-      ``1`` on), number of production steps (``n_prod``), starting
-      configuration (``random`` or space-separated site indices), whether to
-      write a per-step trace (``write_trace``), number of equilibration steps
-      (``n_equil``), restart probability (``restart_prob``), and random seed
-      (``-1`` for system clock, any positive integer for a fixed seed).
-      Temperature is not stored in ``INMC``; instead, ``TEMPERATURES`` in
-      :term:`SODPROJECT` lists one temperature per line for the ``sod_mc.sh``
-      loop.  Read by :term:`mcsod` via ``sod_mc.sh``.  A copy is saved next to
-      each MC run's output (``nXX/MCT_TTTK/CPMEx/``) for reference.  Uniform
-      random sampling uses :term:`randomsod` and does not read ``INMC``.
+      :term:`SODPROJECT`. Its seven standard data values specify symmetry
+      reduction, production length, starting configuration, trace output,
+      equilibration length, restart probability, and random seed.
+      Add ``hamiltonian CPME`` or ``hamiltonian CE`` immediately after the seed.
+      Seven-value inputs select CPME by default. Sampling temperatures come
+      from the project-level ``TEMPERATURES``. See :doc:`cpme_mc` for the
+      units and options for each Hamiltonian.
 
    INGC
       Input file for grand-canonical analysis, placed in an ``x???/``
@@ -203,25 +199,16 @@ Glossary
    MCT
       A Metropolis Monte Carlo output directory, named ``MCT_TTTK`` where
       ``TTT`` is the integer temperature in kelvin (e.g. ``MCT_600K``).
-      Lives directly under ``nXX/`` (sampling method first); because the
-      Metropolis walk is Hamiltonian-driven, the run's ``ENSEMBLE``,
-      ``ENERGIES``, ``OUTMC``, ``INMC`` and optional ``MCTRACE`` are written
-      in a ``CPMEx`` subdirectory, ``nXX/MCT_TTTK/CPMEx/``.  All ``MCT_*K``
-      directories are processed together by ``sod_mcstat.sh`` to perform
-      thermodynamic integration.
+      Lives directly under ``nXX/``. CPME results are written under
+      ``CPME0/``, ``CPME1/`` or ``CPMEh/``. CE results are written under
+      ``CE/``, ``CE_lambda/`` or ``CE_cells/``, depending on the run mode.
+      See :doc:`cpme_mc` for each output layout.
 
    mcsod
-      The Metropolis Monte Carlo sampling executable.  Uses a :term:`CPME`
-      effective Hamiltonian to drive sampling of the configuration space at a
-      single temperature.  The loop over multiple temperatures is handled by
-      ``sod_mc.sh``, which invokes one single-temperature MC run per
-      ``TEMPERATURES`` entry.  Reads :term:`INSOD`, :term:`INMC`, and
-      ``SODPROJECT/cpme.model`` when present, and writes output to
-      ``nXX/MCT_TTTK/CPMEx/``.  Any ε corrections from
-      :term:`calibration energies` are already baked into the loaded
-      Hamiltonian before sampling begins.  Normally invoked via
-      ``sod_mc.sh``.  For energy-free uniform random sampling, see
-      :term:`randomsod`.
+      The Metropolis Monte Carlo sampler invoked via ``sod_mc.sh``.
+      The Hamiltonian line in :term:`INMC` selects :term:`CPME` or CE.
+      CPME runs separately at each temperature. A CE temperature ladder
+      starts each colder run from the preceding configuration.
 
    randomsod
       The uniform random-sampling executable (wrapper ``sod_random.sh``).
@@ -235,7 +222,8 @@ Glossary
       ``-sym on``.
 
    mcstatsod
-      The Monte Carlo thermodynamics program.  Run from ``nXX/``, it reads
+      The Monte Carlo thermodynamics program invoked via ``sod_mcstat.sh``
+      from ``nXX/``. For CPME, it reads
       ``../TEMPERATURES`` and the ``MCT_TTTK/CPMEx/ENSEMBLE`` and
       ``MCT_TTTK/CPMEx/ENERGIES`` files for each sampled temperature (the
       ``CPMEx`` variant is taken from ``../cpme.model``, defaulting to
@@ -247,8 +235,9 @@ Glossary
       \mathrm{lev})` anchors the integration; a linear extrapolation
       handles the tail from the highest sampled inverse temperature to
       :math:`\beta = 0`.  Output is written to ``thermodynamics.dat`` in
-      the same column format as :term:`statsod`.  Always invoked via
-      ``sod_mcstat.sh`` from ``nXX/``.  See also :term:`MCT`.
+      the same column format as :term:`statsod`. CE supports integration
+      over a fixed-interaction temperature ladder or over a coupling ladder
+      at one temperature (see :ref:`mc-ce`).
 
    molecule substitution
       Substitution of a rigid multi-atom molecular group at a crystal site,
@@ -316,7 +305,7 @@ Glossary
       it contains one line per :term:`inequivalent configuration` listing its
       index, :term:`degeneracy`, and substituted atom positions. For Monte
       Carlo output from ``mcsod``, rows and Omega have sampler-dependent
-      meanings documented in ``OUTMC`` and the CPME/MC guide. ENSEMBLE is
+      meanings documented in ``OUTMC`` and the Monte Carlo guide. ENSEMBLE is
       required by :term:`statsod`, :term:`gcstatsod`, and
       ``sqssod``. Known as ``OUTSOD`` in versions of SOD before 0.80.
 

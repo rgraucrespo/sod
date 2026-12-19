@@ -1,0 +1,105 @@
+example21 — learning a per-atom property from a few DFT calculations
+=====================================================================
+
+This example illustrates two tools working together:
+
+  sod_mace_confselect.sh    choose which configurations are worth calculating
+  sod_mace_trainlocal.sh    learn a per-atom property from the ones you did
+
+The system is the La2(Zr,Sn)2O7 pyrochlore solid solution — the same one as
+example05, regenerated with FILER = 0 so that every cYY/ folder holds a
+structure. The property is the 119Sn isotropic NMR chemical shift, one value per
+Sn atom.
+
+  531 configurations across n00 (pure La2Sn2O7) to n16 (pure La2Zr2O7)
+  530 of them carry ATOMDATA; n16 has no Sn atom, so it has no labels
+  4248 labelled Sn atoms in total
+
+n16 is deliberately kept. It is the case of a configuration containing no atom
+of any trained element, and the tools have to handle it — you should see an
+ATOMDATA_PRED there with a comment saying it is empty, not a missing file.
+
+Files in each nXX/cYY/
+----------------------
+
+  configuration.cif   the structure, written by sod_gener.sh from INSOD
+  ATOMDATA            the DFT 119Sn shift of each Sn atom, keyed by its 1-based
+                      index in that structure's atom order
+
+Walking through it
+------------------
+
+Everything below needs SOD_PYTHON pointing at an interpreter with torch, ase and
+mace-torch. See pysod/README.md.
+
+**1. Choose what to calculate.** In a real project this comes first, before any
+DFT. The selection uses only the frozen MACE descriptors, so it costs no DFT at
+all:
+
+    cd examples/example21
+    sod_mace_confselect.sh -fraction 0.10 -elements Sn -cache descriptors.npz
+
+That writes CONFSELECT, a list of 53 configurations chosen to cover the Sn
+environments the ensemble contains, and a manifest recording how. Run it again
+at another budget and the cache makes it instant. Give it no -elements and it
+covers every atom instead, which is what you would want when selecting
+configurations to fine-tune a potential on energies and forces.
+
+**2. Do the DFT.** Not here — this example ships the results already, in the
+ATOMDATA files, so that the rest can be run without a supercomputer.
+
+**3. Learn from them, and predict everywhere else:**
+
+    sod_mace_trainlocal.sh train -out runs/sn_shift
+
+Which reads mace_trainlocal_settings.yaml, fits one ridge readout per target element
+over frozen MACE descriptors, assesses it by holding out whole configurations,
+and writes an ATOMDATA_PRED into every cYY/ — including the ones that were never
+labelled. Then, to apply the saved model somewhere else without any labels at
+all:
+
+    sod_mace_trainlocal.sh predict -trained runs/sn_shift/model -out runs/pred
+
+Where the labels come from
+--------------------------
+
+The DFT shifts are from
+
+    https://github.com/salrodgom/data_descriptors_NMR_pyro   (commit 8dc90c2)
+
+which holds all 530 configurations with at least one Sn as SnNN_MM.POSCAR
+structures plus PEAKS/NAMES. That repository is the full dataset behind
+example05, which ships PEAKS for only seven of the seventeen levels; for those
+seven, its rows are byte-identical to example05's and in the same order.
+
+  tools/peaks_to_atomdata.py <clone of that repository>
+
+regenerates every ATOMDATA file. It does not trust the index mapping, it checks
+it: for each configuration the species sitting on every parent site must agree
+between SOD's structure and the dataset's, and it aborts on any disagreement.
+That matters, because the two order the B sublattice differently — the dataset
+groups the substituted Zr first, while SOD leaves substituted atoms in place, so
+Zr sits exactly where the ENSEMBLE says and the Sn indices are not contiguous.
+Only because both list Sn in ascending parent-site order is PEAKS column k the
+k-th Sn atom of configuration.cif. Getting that wrong would attach every shift
+to the wrong atom and still train perfectly happily.
+
+What this example does not tell you
+-----------------------------------
+
+The shifts were calculated on DFT-relaxed geometries, and the structures here
+are the ideal ones SOD generates. So a model fitted here learns a mapping from
+an idealised geometry to a relaxed-geometry target. That is a legitimate thing
+to want — it is what lets you predict a shift without running a relaxation
+first — but it is not the same as training on matched geometries, and the
+accuracy you measure here is not the accuracy of the latter.
+
+If you want the relaxed geometries instead, sod_mace_run.sh will produce them:
+
+    sod_mace_run.sh -relax -relaxcell
+
+and then point mace_trainlocal_settings.yaml at relaxed.cif. They are not shipped,
+to keep the example small.
+
+See docs/confselect.rst and docs/trainlocal.rst for the tools themselves, the
+validation policy, and what their numbers do and do not mean.

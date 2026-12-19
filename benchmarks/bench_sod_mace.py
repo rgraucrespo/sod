@@ -38,7 +38,7 @@ sys.path.insert(0, str(ROOT / "pysod"))
 
 import torch  # noqa: E402
 
-import mace_backend as mb  # noqa: E402
+import pysod.mace.backend as mb  # noqa: E402
 
 DEFAULT_LEVEL = ROOT / "examples" / "example01" / "FILER0_mace" / "n04"
 DEFAULT_STRUCTURE = "configuration.cif"

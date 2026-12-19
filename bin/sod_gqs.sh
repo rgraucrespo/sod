@@ -6,15 +6,22 @@
 SOD_BIN=$(cd "$(dirname "$0")" && pwd)
 . "${SOD_BIN}/sod_common.sh"
 
+sod_show_help "$@" <<'HELP' && exit 0
+Usage: sod_gqs.sh
+
+Run from SODPROJECT or a composition directory. Reads ENSEMBLE, ENERGIES,
+TEMPERATURES and OUTSQS, generating OUTSQS from INSQS if needed. Writes
+OUTGQS and wc_parameters.dat beside the ensemble.
+HELP
+sod_require_no_arguments "$@" || exit 1
+
+
 SODPROJECT="$(sod_require_project_root "$PWD")" || exit 1
 LEVEL_NAME="$(sod_find_enclosing_level_name "$SODPROJECT" "$PWD" || true)"
 cd "$SODPROJECT" || exit 1
 
 check_sodproject() {
-  if [ ! -f EQMATRIX ]; then
-    echo "Error: EQMATRIX not found in $(pwd). Run combsod first."
-    exit 1
-  fi
+  sod_ensure_symmetry "$SODPROJECT" || exit 1
 }
 
 run_for() {
@@ -47,6 +54,7 @@ elif [ -n "$LEVEL_NAME" ]; then
     echo "Error: ENERGIES not found in ${LEVEL_NAME}/."
     exit 1
   fi
+  check_sodproject
   for f in EQMATRIX supercell.cif INSOD; do
     if [ ! -f "$f" ]; then
       echo "Error: $f not found in SODPROJECT/."

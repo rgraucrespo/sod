@@ -1,3 +1,88 @@
+## Version 0.93 (19 December 2026)
+
+### Cluster expansion and Monte Carlo
+
+- **Fit and sample binary cluster expansions.** `sod_cefit.sh` scans the
+  available configurations and energies, reports the orbit basis from `INCE`,
+  and cross-validates and fits a portable `ce.model`. Run that model with
+  `sod_mc.sh` on independent repeat cells or warm-started temperature ladders.
+  An optional `.dT` file supplies temperature-dependent interactions.
+- **Compute short-range-order thermodynamics.** `sod_mcstat.sh` integrates
+  fixed-interaction CE temperature ladders and fixed-temperature CE coupling
+  ladders. It also compares heat-capacity peaks across cell sizes at matched
+  composition. Coupling points and critical scans can run concurrently with
+  `SOD_MC_JOBS`. CE and CPME report pair correlations, Warren–Cowley parameters
+  and local neighbour populations. CE can save sampled structures, and
+  `sod_mcobs.sh` can recover CPME pair means from saved ensembles.
+- **Rerun older Monte Carlo ladders before integrating.** CPME integration now
+  uses the exact infinite-temperature energy and reports sampling and
+  quadrature errors in `thermodynamics_cpme.dat`. New `OUTMC` records verify
+  the Hamiltonian and samples. Faster CE swaps and revised random draws can
+  change trajectories obtained with a fixed seed. Two-site CE runs now sample
+  both arrangements, and CPME reports acceptance per attempted move.
+
+### Structures and symmetry
+
+- **Start from a disordered CIF.** `sod_cif2sod.sh` writes `INSOD` and `SGO`
+  from partial occupancies and identifies supercells that can express the
+  requested composition. It can reduce centred cells to primitive cells or
+  set up a substitution range. `sod_sym.sh` writes symmetry data and counts
+  inequivalent configurations without enumerating them, including counts
+  above 64 bits.
+- **Export the average structure as a CIF.** `sod_sod2cif.sh` writes fractional
+  occupancies for canonical and grand-canonical ensembles. Canonical
+  infinite-temperature occupancies are available directly from enumeration.
+  When relaxed structures cover every configuration, SOD can also average
+  their cells and coordinates in the parent symmetry and report static
+  displacement parameters. `sod_cell2data.sh` converts complete `CELL`
+  tables for averaging with `sod_stat.sh`.
+- **Work through two new notebooks.** Example02 follows cation inversion in
+  a spinel as temperature changes. Example04 follows mixing enthalpy,
+  relaxed cell parameters and the average structure of a perovskite.
+  The public archive includes example04's relaxed structures for this
+  workflow and omits generated trajectories and run logs.
+
+### MACE and spectroscopy
+
+- **Choose configurations and learn from your own calculations.**
+  `sod_mace_confselect.sh` selects representative configurations from a
+  budget or coverage target. `sod_mace_finetune.sh` fine-tunes and
+  cross-validates a MACE model on DFT relaxations, and
+  `sod_mace_trainlocal.sh` predicts per-atom properties from sparse labels.
+- **Use the renamed `sod_mace_run.sh` in place of `sod_mace.sh`.** Rename
+  `mace_settings.yaml` to `mace_run_settings.yaml`. Each MACE tool now uses
+  its own settings file. Runs report progress, save completed configurations
+  and resume when inputs match, including the checkpoint and structures.
+  Restarts can recover variable-cell volumes and check for missing enthalpies.
+- **Build NMR spectra from per-atom values.** `sod_vasp_nmr.sh` extracts
+  shieldings from current and older VASP output. `sod_atomdata2peaks.sh`
+  prepares the peak lists for `sod_p2s.sh` and can use calculated values
+  wherever they are available. Example21 demonstrates the workflow with
+  ¹¹⁹Sn chemical shifts in a pyrochlore.
+
+### Statistics, calculators and installation
+
+- **Canonical statistics** includes all tied ground states and their residual
+  entropy at 0 K, accepts wider observable tables and spectra, and rejects
+  malformed or duplicate energy rows. Probability tables retain more digits
+  for downstream analysis. The compiled tools use the same CODATA value of
+  the Boltzmann constant.
+- **Grand-canonical statistics** verifies the requested composition at finite
+  temperature and uses the correct ideal-disorder weights for truncated
+  composition ranges. It validates temperatures and observable columns and
+  preserves previous results when analysis fails.
+- **Calculator workflows** flag stale energies after input regeneration.
+  Newly generated VASP launchers track calculation inputs, and energy
+  extraction preserves the existing table when a level yields no energies.
+  Job launchers run the selected configurations and report job failures.
+  Multi-level structure generation works across composition levels, and
+  SQS and GQS use the nearest periodic image in nonorthogonal cells.
+- **Install and script SOD.** `make install` includes the space-group
+  operator library. The optional `pysod` package can be installed with pip,
+  and `pysod.run` drives the same workflow wrappers from Python. The
+  manual includes a calculator-free quick start using bundled energies,
+  and core commands provide help from outside a project.
+
 ## Version 0.92 (30 August 2026)
 
 Structure generation gains a way to say *which* configurations you want, symmetry

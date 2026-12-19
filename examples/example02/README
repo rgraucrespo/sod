@@ -1,0 +1,96 @@
+example02 — cation inversion in a spinel, from the full ensemble
+===============================================================
+
+Al/Fe substitution in the 56-atom cubic cell of magnetite, Fe3O4 (space group
+Fd-3m). The 24 Fe sites of that cell are not equivalent: 8 of them are the
+tetrahedral 8a orbit and 16 the octahedral 16d, and the substituted species
+occupies both. That is what makes this example worth having — for every other
+example in the repository the substituted sites lie in a single orbit, where
+the average occupancy is the composition and says nothing more.
+
+INSOD enumerates every composition, nsubs = 0:16:
+
+  n00  x = 0.000       1 configuration    of        1 arrangement
+  n04  x = 0.167      97                 of    10626
+  n08  x = 0.333    4222                 of   735471
+  n12  x = 0.500   14876                 of  2704156
+  n16  x = 0.667    4222                 of   735471
+
+Every level's ENSEMBLE is committed. n04 is the fixture for the sod2cif
+regression test, which checks the orbit average against an explicit expansion
+of all 10626 configurations.
+
+The notebook
+------------
+
+  cation_inversion.ipynb        (on n16)
+
+n16 puts 16 Al on the 24 cation sites, which is Fe8Al16O32 — eight formula
+units of FeAl2O4, hercynite. The composition fixes the total number of Al but
+not how they divide between the two sublattices, and that division is the
+spinel inversion parameter x:
+
+  (Fe(1-x) Al(x))[tet] [Fe(x) Al(2-x)][oct] O4
+
+The notebook computes x(T) from the ensemble rather than from a model of the
+distribution: every one of the 4222 symmetry-distinct configurations is
+relaxed with MACE, statsod weights them by energy and degeneracy, and the Al
+occupancy of the 8a orbit — which is what sod_sod2cif.sh reports per orbit — is
+x. It runs from 0 (the ordered ground state) towards the random limit 16/24 =
+2/3 at infinite temperature.
+
+Energies
+--------
+
+  sod_mace_run.sh -relax -relaxcell -lattice cub      (in n16/)
+
+Atoms and cell are relaxed, which matters rather than being a refinement: an
+Al-O bond is shorter than an Fe-O bond, so swapping the two cations between a
+tetrahedral and an octahedral site is accommodated by the oxygen sublattice
+moving. Holding the ideal geometry would measure the cost of not letting it.
+
+n16/ENERGIES is committed, so the notebook runs without the MACE stack: the
+energy step finds its work already done and skips it. Recomputing it takes
+hours on a GPU.
+
+These are foundation-model energies, with no treatment of the Fe(2+) magnetic
+moment, in one 56-atom cell. They illustrate the workflow; they are not
+hercynite's phase behaviour.
+
+The absent Jahn-Teller effect has been measured rather than assumed. Scanning
+the relaxed ground state along the JT-active nu2 (E) mode -- the FeO4
+tetrahedron flattened at constant bond length -- gives a clean parabola with no
+cusp at the origin, so the model's linear JT coupling is zero to within 0.03 eV
+per unit amplitude and any well is shallower than 0.01 meV. Tetrahedral
+high-spin Fe(2+) is a 5E term, which is JT-active in first order, so this is
+physics the foundation model does not have; TODO.md records what installing it
+by fine-tuning on DFT+U would require and what it would do to the inversion
+curve (raise it by a few per cent, in the direction it already leans).
+
+Statistics
+----------
+
+  sod_stat.sh          in n16/: probabilities.dat and thermodynamics.dat
+  sod_sod2cif.sh       in n16/: the average structure, per orbit
+
+n16 carries its own TEMPERATURES, because statsod reads that file from the
+directory it runs in.
+
+The oxygen is at (u, u, u) on 32e, the one site in this structure with a free
+coordinate, so the averaged geometry sod_sod2cif.sh writes actually moves it —
+u is the parameter that responds to which cation sits where.
+
+What is not committed
+---------------------
+
+The 4222 cYY/ directories, their relaxed structures and MACE_RELAXATION.dat.
+sod_gener.sh regenerates the enumeration in a minute and it is deterministic,
+so what you get is what produced the committed ENERGIES; the relaxed structures
+need the MACE stack.
+
+History
+-------
+
+Before this notebook the example was enumeration-only (FILER = -1) and carried
+no energies. FILER is now 0, so sod_gener.sh writes a configuration.cif per
+configuration and any calculator can be pointed at them.

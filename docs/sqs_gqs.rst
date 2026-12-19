@@ -48,20 +48,27 @@ provably the global optimum — enlarge the sample to improve it.
 
 .. note::
 
-   **Future direction.** SOD does not yet perform a *directed* search for the
-   SQS (e.g. simulated annealing or basin-hopping that minimises the score
-   ``Q`` as a pseudo-energy to drive the configuration toward ideal
-   randomness). At present the SQS can only be selected from a pre-generated
-   ensemble (enumerated or randomly sampled). A directed-search mode is a
-   planned enhancement.
+   **Why there is no directed search.** SOD selects the SQS from a
+   pre-generated ensemble; it does not drive a configuration toward ideal
+   randomness by simulated annealing or basin-hopping on the score ``Q``.
+   That matters less than it might seem. When the supercell admits full
+   enumeration, ranking the whole ensemble is exhaustive, so the SQS found is
+   the global optimum and no search could improve on it. When the supercell
+   is too large to enumerate, it is large precisely because its
+   configurational space is vast, and in such a cell even a single random
+   configuration is a good representation of the disordered system: its
+   correlation functions already sit close to the ideal random values.
+   Picking the best of thousands of random configurations is then very likely
+   to be sufficient. If the best ``Q`` in a sample still looks too high,
+   enlarging the sample is the remedy.
 
 Workflow
 --------
 
 **From a full enumeration** (``sod_comb.sh`` → ``nXX/ENSEMBLE``):
 
-Prerequisites: ``sod_comb.sh`` must have been run to generate ``EQMATRIX``,
-``supercell.cif``, and ``nXX/ENSEMBLE``.
+Prerequisites: ``nXX/ENSEMBLE`` and ``INSQS``. Symmetry files are generated
+automatically if missing.
 
 1. Create an ``INSQS`` file in SODPROJECT/ (or in ``nXX/`` for a per-composition
    override).
@@ -76,7 +83,7 @@ Prerequisites: ``sod_comb.sh`` must have been run to generate ``EQMATRIX``,
 
 **From a random sample** (``sod_random.sh`` → ``nXX/random/ENSEMBLE``):
 
-Prerequisites: ``sod_comb.sh`` must have been run (for ``EQMATRIX`` and
+Prerequisites: symmetry data is generated automatically (for ``EQMATRIX`` and
 ``supercell.cif``); ``sod_random.sh`` must have produced ``nXX/random/ENSEMBLE``.
 
 1. Create ``INSQS`` in ``nXX/random/`` (alongside ``ENSEMBLE``).
@@ -151,7 +158,10 @@ Key parameters:
   ``sqssod`` scorer currently uses pair correlations only, so order 2 controls
   the SQS score and entries for orders 3+ are ignored by ``sqssod``.
 - **Cutoff radii**: one per order from 2 to MaxOrder, in Å. ``sqssod`` uses the
-  order-2 value as the pair cutoff.
+  order-2 value as the pair cutoff. Both SQS and GQS use the shortest periodic
+  distance between sites, including in rhombohedral, hexagonal and triclinic
+  cells. Each pair of sites is counted through its nearest image; increasing
+  the cutoff does not add further periodic images of that pair.
 - **Weights**: one per order from 2 to MaxOrder. ``sqssod`` uses the order-2
   weight in the pair-family error normalization.
 - **Scoring**: van de Walle matched-diameter scoring, ``Q = -omega * L +

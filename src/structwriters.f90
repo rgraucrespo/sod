@@ -57,18 +57,22 @@ contains
   ! ---------------------------------------------------------------------------
 
   subroutine sw_write_cif_p1(confdir, nat, sym_arr, coords, &
-      a, b, c, al, be, ga, ok)
+      a, b, c, al, be, ga, ok, filename)
     character(len=*), intent(in) :: confdir
     integer, intent(in) :: nat
     character(len=*), intent(in) :: sym_arr(:)
     real(real64), intent(in) :: coords(:, :), a, b, c, al, be, ga
     logical, intent(out) :: ok
 
+    character(*), optional, intent(in) :: filename
+    character(:), allocatable :: path
     integer :: unit_out, at, ios
     character(len=16) :: lbl
 
     ok = .false.
-    open(newunit=unit_out, file=trim(confdir)//'/configuration.cif', &
+    path = trim(confdir)//'/configuration.cif'
+    if (present(filename)) path = trim(confdir)//'/'//filename
+    open(newunit=unit_out, file=path, &
       status='replace', action='write', iostat=ios)
     if (ios /= 0) return
 

@@ -31,6 +31,13 @@ EX="$ROOT/examples"
 
 . "${BIN}/sod_common.sh"
 
+# Legacy regression cases exercise the enumeration executable in isolation.
+# Its symmetry inputs are now produced by the preceding public workflow stage.
+combsod() {
+    "$BIN/sod_sym.sh" >/dev/null || return 1
+    "$BIN/combsod" "$@"
+}
+
 pass=0; fail=0; skip=0
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -177,6 +184,239 @@ test_combsod() {
     else
         fail=$((fail+1))
     fi
+}
+
+# Exercise both regeneration paths through the installed interface. Use the
+# generated structure inputs and a synthetic table so no calculator is needed.
+test_regenerated_energy_inputs() {
+    local label="Statistics refuse energies for changed generated inputs"
+    local tmp result
+    tmp=$(mktemp -d) || return 1
+    result=$(
+      {
+        set -e
+        export PATH="$BIN:$PATH" TERM=dumb
+        cd "$tmp"
+        cp "$EX/example01/FILER11_vasp/"{INSOD,SGO,INCAR} .
+        sod_comb.sh
+        awk 'BEGIN {for (i=1; i<=71; i++) print i, -i}' > n04/ENERGIES
+        cp n04/ENERGIES original
+        # Legacy and identical generation remain usable.
+        sod_stat.sh
+        (cd n04 && sod_gener.sh -choose 1 && sod_stat.sh)
+        sod_comb.sh
+        sod_stat.sh
+
+        # Calculator inputs can change without changing the ensemble.
+        printf '\nENCUT = 600\n' >> INCAR
+        (cd n04 && sod_gener.sh -choose 1)
+        if (cd n04 && sod_stat.sh) > stat.log 2>&1; then
+            echo "Statistics accepted the old energies after INCAR changed" >&2
+            exit 1
+        fi
+        grep -q 'c01/INCAR' stat.log
+        cmp n04/ENERGIES original
+
+        # A replacement table is readable. Preserve its pre-regeneration
+        # baseline across multiple runs with a new cell.
+        sod_gener.sh
+        awk 'BEGIN {for (i=1; i<=71; i++) print i, -i-1}' > n04/ENERGIES
+        sod_stat.sh
+        sed 's/4\.22/4.23/g' INSOD > INSOD.new
+        mv INSOD.new INSOD
+        sod_comb.sh
+        sod_comb.sh
+        if sod_stat.sh > stat.log 2>&1; then
+            echo "Statistics accepted the previous cell's energies" >&2
+            exit 1
+        fi
+        grep -q 'c01/POSCAR' stat.log
+      } 2>&1
+    )
+    if [ "$?" -eq 0 ]; then
+        pass_line "$label"
+        pass=$((pass+1))
+    else
+        fail_line "$label"
+        printf '%s\n' "$result" | tail -12 | indent
+        fail=$((fail+1))
+    fi
+    rm -rf "$tmp"
+}
+
+test_vasp_run_provenance() {
+    local label="VASP run provenance survives collection and rejects stale inputs"
+    local tmp result
+    tmp=$(mktemp -d) || return 1
+    result=$(
+      {
+        set -e
+        export PATH="$BIN:$PATH" TERM=dumb
+        cd "$tmp"
+        cp "$EX/example01/FILER11_vasp/"{INSOD,SGO,INCAR} .
+        sod_comb.sh
+        cat > mock-vasp <<'SCRIPT'
+#!/bin/bash
+if [[ "${SOD_FAIL_FIRST:-}" == yes && "${PWD##*/}" == c01 ]]; then
+  exit 1
+fi
+exec > OUTCAR
+printf '  energy  without entropy= -12.2  energy(sigma->0) = -12.0\n'
+printf '%s\n' "${SOD_FAIL_FIRST:-first run}"
+SCRIPT
+        chmod +x mock-vasp
+        export SOD_VASP="$tmp/mock-vasp"
+        ./job_sender
+        sod_vasp_ener.sh
+        grep -q '^# sod-vasp-v1 1 c01 ' n04/ENERGIES
+        sod_stat.sh
+        cp n04/ENERGIES saved
+        printf '\nENCUT = 700\n' >> n04/c01/INCAR
+        if sod_vasp_ener.sh > collect.log 2>&1; then exit 1; fi
+        grep -q 'does not match its VASP run record' collect.log
+        cmp saved n04/ENERGIES
+        if sod_stat.sh > stat.log 2>&1; then exit 1; fi
+        grep -q 'differs from the recorded VASP inputs' stat.log
+        export SOD_FAIL_FIRST=yes
+        if ./job_sender > failed.log 2>&1; then exit 1; fi
+        grep -q 'calculator job failed in n04/c01' failed.log
+        if sod_vasp_ener.sh > collect.log 2>&1; then exit 1; fi
+        cmp saved n04/ENERGIES
+
+        mkdir -p n00/c1
+        cp saved n00/ENERGIES
+        if (cd n00 && sod_vasp_ener.sh) > empty.log 2>&1; then exit 1; fi
+        grep -q 'no VASP energies found' empty.log
+        cmp saved n00/ENERGIES
+      } 2>&1
+    )
+    if [ "$?" -eq 0 ]; then
+        pass_line "$label"
+        pass=$((pass+1))
+    else
+        fail_line "$label" "[provenance check failed]"
+        printf '%s\n' "$result" | tail -12 | indent
+        fail=$((fail+1))
+    fi
+    rm -rf "$tmp"
+}
+
+test_job_sender_selection() {
+    local label="job_sender runs only generated configurations and reports failures"
+    local tmp out
+    tmp=$(mktemp -d) || return 1
+    out=$(
+      {
+        set -e
+        export PATH="$BIN:$PATH" TERM=dumb
+        cat > "$tmp/mock-calculator" <<'SCRIPT'
+#!/bin/bash
+printf '%s\n' "${PWD#"$SOD_TEST_PROJECT/"}" >> "$SOD_TEST_PROJECT/visited"
+if [[ "${PWD##*/}" == "${SOD_TEST_FAIL_CONFIG:-}" ]]; then exit 1; fi
+printf '  energy  without entropy= -12.2  energy(sigma->0) = -12.0\n' > OUTCAR
+SCRIPT
+        chmod +x "$tmp/mock-calculator"
+        export SOD_GULP="$tmp/mock-calculator" SOD_LAMMPS="$tmp/mock-calculator" SOD_VASP="$tmp/mock-calculator"
+        export SOD_CASTEP="$tmp/mock-calculator" SOD_QE="$tmp/mock-calculator"
+        for backend in FILER1_gulp FILER2_lammps FILER11_vasp FILER12_castep FILER13_QE; do
+            export SOD_TEST_PROJECT="$tmp/$backend"
+            mkdir "$SOD_TEST_PROJECT"
+            find "$EX/example01/$backend" -maxdepth 1 -type f -exec cp {} "$SOD_TEST_PROJECT" \;
+            cd "$SOD_TEST_PROJECT"
+            sod_comb.sh
+            test -d n04/c02
+            (cd n04 && sod_gener.sh -choose 1)
+            ./job_sender
+            printf 'n04/c01\n' > expected
+            cmp expected visited
+        done
+
+        # Ranked selections from a sampled ensemble resolve to the nested
+        # directory. An earlier launcher is preserved if generation fails.
+        export SOD_TEST_PROJECT="$tmp/FILER1_gulp"
+        cd "$SOD_TEST_PROJECT"
+        mkdir n04/random
+        cp n04/ENSEMBLE n04/random/
+        printf '# rank config\n1 2\n' > n04/random/OUTSQS
+        (cd n04/random && sod_gener.sh -choose bestSQS)
+        cp job_sender saved_sender
+        if (cd n04/random && sod_gener.sh -choose 1000); then exit 1; fi
+        cmp saved_sender job_sender
+        : > visited
+        (cd n04 && ../job_sender)
+        printf 'n04/random/c02\n' > expected
+        cmp expected visited
+
+        # A successful later calculation must not mask an earlier failure.
+        (cd n04 && sod_gener.sh -first 2)
+        : > visited
+        if SOD_TEST_FAIL_CONFIG=c01 ./job_sender > jobs.log 2>&1; then exit 1; fi
+        grep -q 'calculator job failed in n04/c01' jobs.log
+        printf 'n04/c01\nn04/c02\n' > expected
+        cmp expected visited
+      } 2>&1
+    )
+    if [ "$?" -eq 0 ]; then
+        pass_line "$label"
+        pass=$((pass+1))
+    else
+        fail_line "$label" "[selection or calculator status check failed]"
+        printf '%s\n' "$out" | tail -15 | indent
+        fail=$((fail+1))
+    fi
+    rm -rf "$tmp"
+}
+
+test_wrapper_help_and_quick_start() {
+    local label="Core wrapper help, argument errors and calculator-free quick start"
+    local tmp out
+    tmp=$(mktemp -d) || return 1
+    out=$(
+      {
+        set -e
+        export PATH="$BIN:$PATH" TERM=dumb
+        cd "$tmp"
+        for tool in sym comb gener stat gcstat random cpme mc mcstat sqs gqs vasp_ener; do
+            for flag in -h --help; do
+                output=$( "sod_${tool}.sh" "$flag" )
+                printf '%s\n' "$output" | grep -q "^Usage: sod_${tool}.sh"
+            done
+            if "sod_${tool}.sh" --unknown > bad.log 2>&1; then exit 1; fi
+            if grep -q 'could not locate SODPROJECT' bad.log; then exit 1; fi
+        done
+        if command -v python3 >/dev/null 2>&1; then
+            output=$(SOD_PYTHON=python3 sod_mace_run.sh --help)
+            printf '%s\n' "$output" | grep -q '^usage: sod_mace_run.sh'
+        fi
+
+        example="$EX/example01/FILER0_mace"
+        cp "$example/INSOD" "$example/SGO" .
+        if sod_gener.sh -choose --unknown > bad.log 2>&1; then exit 1; fi
+        if sod_random.sh -sym on -nconf --unknown > bad.log 2>&1; then exit 1; fi
+        if [ -e EQMATRIX ] || [ -e supercell.cif ]; then exit 1; fi
+
+        sod_comb.sh
+        cmp "$example/n04/ENSEMBLE" n04/ENSEMBLE
+        grep -q '71 configurations; sum_degeneracies = 35960' n04/ENSEMBLE
+        cp "$example/n04/ENERGIES" n04/
+        cd n04
+        sod_stat.sh --help
+        if sod_stat.sh --unknown; then exit 1; fi
+        if [ -e thermodynamics.dat ] || [ -e probabilities.dat ]; then exit 1; fi
+        sod_stat.sh
+        test -s thermodynamics.dat
+        test -s probabilities.dat
+      } 2>&1
+    )
+    if [ "$?" -eq 0 ]; then
+        pass_line "$label"
+        pass=$((pass+1))
+    else
+        fail_line "$label" "[help or quick-start check failed]"
+        printf '%s\n' "$out" | tail -15 | indent
+        fail=$((fail+1))
+    fi
+    rm -rf "$tmp"
 }
 
 # ── test_genersod ─────────────────────────────────────────────────────────────
@@ -791,20 +1031,12 @@ INSQSEOF
 # ── test_eqmatrix_only ────────────────────────────────────────────────────────
 # sod_comb.sh -eqmatrix-only on a supercell too large to enumerate.
 #
-# randomsod -sym on requires EQMATRIX, but the only producer of one is combsod,
-# whose enumeration is infeasible at exactly the sizes where random sampling is
-# wanted: example18 is C(192,96) ~ 3e17 configurations and combsod dies in the
-# allocator.  It dies *after* writing supercell.cif, EQMATRIX and OPERATORS, so
-# the files were obtainable, but only as the by-product of a failed run that
-# exits 1 and prints "problem too large for SOD".  -eqmatrix-only makes that an
-# intentional, successful operation.
+# example18 has C(192,96) ~ 3.61e56 configurations, so full enumeration is
+# impossible. The compatibility flag now invokes sod_sym.sh without enumeration.
 #
 # Checks that the run succeeds, that the three artefacts are byte-identical to
-# the ones committed for example18 (i.e. the flag changes when combsod stops,
-# not what it writes), that no ENSEMBLE is produced, and that randomsod -sym on
-# then works against the result.  Also checks that the site-count validation
-# still fires, since the whole point of stopping after setup_targets rather
-# than before it is that a bad INSOD is still rejected.
+# the ones committed for example18, that no ENSEMBLE is produced, and that
+# randomsod -sym on works against the result. Invalid site counts are rejected.
 #
 # $1 = display label   $2 = example18 directory
 test_eqmatrix_only() {
@@ -872,6 +1104,42 @@ test_eqmatrix_only() {
 
     rm -rf "$tmp" "$bad"
     pass_line "$label"; pass=$((pass+1))
+}
+
+test_sod_sym_counts() {
+    local label="$1" example="$2" level="$3" expected="$4"
+    local tmp out
+    tmp=$(mktemp -d)
+    cp "$EX/$example/INSOD" "$EX/$example/SGO" "$tmp/"
+    out=$(cd "$tmp" && "$BIN/sod_sym.sh" 2>&1)
+    if [ $? -ne 0 ] || ! awk -v l="$level" -v n="$expected" \
+        '$1 == l && ("x" $2) == ("x" n) { found=1 } END { exit !found }' "$tmp/OUTSYM" 2>/dev/null; then
+        fail_line "$label" "[wrong Burnside count or symmetry failed]"
+        printf '%s\n' "$out" | tail -3 | indent
+        fail=$((fail+1))
+    elif [ -e "$tmp/ENSEMBLE" ] || ls "$tmp"/n*/ENSEMBLE >/dev/null 2>&1; then
+        fail_line "$label" "[symmetry-only step enumerated configurations]"
+        fail=$((fail+1))
+    else
+        pass_line "$label"; pass=$((pass+1))
+    fi
+    rm -rf "$tmp"
+}
+
+test_auto_symmetry() {
+    local label="$1" tmp out
+    tmp=$(mktemp -d)
+    cp "$EX/example06/INSOD" "$EX/example06/SGO" "$tmp/"
+    out=$(cd "$tmp" && "$BIN/sod_random.sh" -nconf 10 -sym on -seed 1 2>&1)
+    if [ $? -ne 0 ] || [ ! -s "$tmp/EQMATRIX" ] || [ ! -s "$tmp/OUTSYM" ] || \
+       [ ! -s "$tmp/n001_001/random/ENSEMBLE" ]; then
+        fail_line "$label" "[missing symmetry was not prepared]"
+        printf '%s\n' "$out" | tail -3 | indent
+        fail=$((fail+1))
+    else
+        pass_line "$label"; pass=$((pass+1))
+    fi
+    rm -rf "$tmp"
 }
 
 # ── test_genersod_multinary_mol_vac ───────────────────────────────────────────
@@ -1142,7 +1410,7 @@ test_cell_completeness() {
 # ── MACE result-file protection (preflight only, no MLIP stack needed) ─────
 
 # ── test_mace_private_api ─────────────────────────────────────────────────────
-# sod_mace calls a few private nvalchemi-toolkit APIs.  mace_backend.PRIVATE_APIS
+# sod_mace_run calls a few private nvalchemi-toolkit APIs.  mace_backend.PRIVATE_APIS
 # is the authoritative list of them and check_private_api() enforces it before a
 # run starts, so a toolkit upgrade that renames or drops one is caught here by
 # `make test` rather than by a user, minutes into a relaxation.  The test also
@@ -1161,11 +1429,11 @@ test_mace_private_api() {
     fi
 
     local out
-    out=$("$py" - "$ROOT/pysod" <<'PYEOF' 2>&1
+    out=$("$py" - "$ROOT" <<'PYEOF' 2>&1
 import sys
 
 sys.path.insert(0, sys.argv[1])
-import mace_backend as mb
+import pysod.mace.backend as mb
 
 mb.check_private_api()
 
@@ -1190,6 +1458,25 @@ PYEOF
     pass_line "$label"; pass=$((pass+1))
 }
 
+# The bookkeeping that decides what a resumed run recomputes. No model is
+# loaded, but reading a relaxed structure back for a CELL row needs ase.
+test_mace_run_resume() {
+    local label="$1" py="${SOD_PYTHON:-python3}" out status
+    if ! command -v "$py" >/dev/null 2>&1 || \
+       ! "$py" -c 'import numpy, ase' >/dev/null 2>&1; then
+        skip_line "$label" "(python numpy/ase stack not installed)"
+        skip=$((skip+1)); return
+    fi
+    out=$("$py" "$ROOT/tests/mace_run_resume.py" "$ROOT" 2>&1); status=$?
+    if [ $status -ne 0 ] || ! printf '%s' "$out" | grep -q '^ok$'; then
+        fail_line "$label" ""
+        printf '%s\n' "$out" | grep -v -E 'Warning|warnings\.warn' | tail -8 | indent
+        fail=$((fail+1)); return
+    fi
+    pass_line "$label"; pass=$((pass+1))
+}
+
+
 test_mace_result_protection() {
     local label="$1"
     local tmp py out i mismatch=0
@@ -1210,7 +1497,7 @@ test_mace_result_protection() {
 
     # The clash list must name the total and stay short: a level can hold
     # thousands of cYY/ directories.
-    out=$(cd "$tmp" && "$py" "$ROOT/pysod/sod_mace.py" -relax -structure POSCAR 2>&1)
+    out=$(cd "$tmp" && PYTHONPATH="$ROOT" "$py" -m pysod.cli.mace_run -relax -structure POSCAR 2>&1)
     if [ $? -eq 0 ] || ! printf '%s' "$out" | grep -q "40 existing result files" || \
        ! printf '%s' "$out" | grep -q "and 32 more" || \
        [ "$(printf '%s' "$out" | head -1 | wc -c)" -gt 400 ]; then
@@ -1230,7 +1517,7 @@ test_mace_result_protection() {
     echo old > "$tmp/n01/CELL"
     echo old > "$tmp/n01/ENTHALPIES"
 
-    out=$(cd "$tmp" && "$py" "$ROOT/pysod/sod_mace.py" -structure POSCAR 2>&1)
+    out=$(cd "$tmp" && PYTHONPATH="$ROOT" "$py" -m pysod.cli.mace_run -structure POSCAR 2>&1)
     if [ $? -eq 0 ]; then
         fail_line "$label" "[single-point rerun ignored stale summary files]"
         mismatch=1
@@ -1244,7 +1531,7 @@ test_mace_result_protection() {
 
     # -force removes them before the run proceeds, whether or not the MLIP
     # stack is present for the run itself.
-    (cd "$tmp" && "$py" "$ROOT/pysod/sod_mace.py" -structure POSCAR -force >/dev/null 2>&1)
+    (cd "$tmp" && PYTHONPATH="$ROOT" "$py" -m pysod.cli.mace_run -structure POSCAR -force >/dev/null 2>&1)
     for i in ENTHALPIES MACE_RELAXATION.dat CELL; do
         if [ -f "$tmp/n01/$i" ]; then
             fail_line "$label" "[-force left stale $i in place]"
@@ -1358,6 +1645,48 @@ test_ensemble_v3_only() {
     fi
 }
 
+test_energy_collection_preserves_tables() {
+    local label="Calculator energy collection preserves tables on empty levels"
+    local tmp out
+    tmp=$(mktemp -d) || return 1
+    out=$(
+      {
+        set -e
+        cd "$tmp"
+        touch INSOD SGO
+        mkdir -p n00/c02 n00/c17 n01
+        printf '# precomputed\n3  -12.0\n' > saved
+        while IFS='|' read -r tool output row expected; do
+          script="$BIN/sod_${tool}_ener.sh"
+          cp saved n00/ENERGIES
+          cp saved n01/ENERGIES
+          if (cd n00 && "$script"); then exit 1; fi
+          cmp saved n00/ENERGIES
+          printf '%s\n' "$row" > "n00/c02/$output"
+          if "$script"; then exit 1; fi
+          printf '%s\n' "$expected" | cmp - n00/ENERGIES
+          cmp saved n01/ENERGIES
+          (cd n00 && "$script")
+          printf '%s\n' "$expected" | cmp - n00/ENERGIES
+          rm "n00/c02/$output"
+        done <<'CASES'
+gulp|output.gout|Final energy = -2.0 eV|2  -2.0000000000
+gulp_single|output.gout|Total lattice energy = -2.0 eV|2  -2.0
+castep|castep.castep|Final energy, E = -2.0 eV|2  -2.0
+qe|pw.out|! total energy = -2.0 Ry|2  -27.21139613
+CASES
+      } 2>&1
+    )
+    if [ "$?" -eq 0 ]; then
+        pass_line "$label"; pass=$((pass+1))
+    else
+        fail_line "$label" ""
+        printf '%s\n' "$out" | tail -12 | indent
+        fail=$((fail+1))
+    fi
+    rm -rf "$tmp"
+}
+
 test_energy_enthalpy_extractors() {
     local label="$1"
     local tmp got expected out mismatch=0
@@ -1394,7 +1723,7 @@ EOF
     fi
 
     # A level with no PSTRESS anywhere must write no ENTHALPIES and clear a
-    # stale one, matching sod_mace.sh at zero pressure.
+    # stale one, matching sod_mace_run.sh at zero pressure.
     mkdir -p "$tmp/n03/c01"
     cp "$tmp/n01/c17/OUTCAR" "$tmp/n03/c01/OUTCAR"
     echo "stale" > "$tmp/n03/ENTHALPIES"
@@ -1486,7 +1815,7 @@ test_sod_mace() {
     for c in "$xdir/$nxx"/c*/; do
         [ -d "$c" ] || continue
         cp -r "$c" "$tmp/$nxx/" || true
-        # Drop any relaxed structure a previous sod_mace.sh run left in the
+        # Drop any relaxed structure a previous sod_mace_run.sh run left in the
         # example tree: copying it in would trip the result-file protection.
         rm -f "$tmp/$nxx/$(basename "${c%/}")"/relaxed.* \
               "$tmp/$nxx/$(basename "${c%/}")"/relaxed_*
@@ -1499,10 +1828,10 @@ test_sod_mace() {
     fi
 
     local out rc
-    out=$(cd "$tmp/$nxx" && PATH="$BIN:$PATH" sod_mace.sh -device cpu -cueq off -batch 2 -q 2>&1)
+    out=$(cd "$tmp/$nxx" && PATH="$BIN:$PATH" sod_mace_run.sh -device cpu -cueq off -batch 2 -q 2>&1)
     rc=$?
     if [ $rc -ne 0 ]; then
-        fail_line "$label" "[sod_mace.sh error]"
+        fail_line "$label" "[sod_mace_run.sh error]"
         echo "$out" | tail -3 | indent
         fail=$((fail+1)); rm -rf "$tmp"; return
     fi
@@ -1528,16 +1857,47 @@ test_sod_mace() {
         fi
     fi
 
-    # A second run must refuse to overwrite existing energies unless -force.
-    local before after
+    # The same calculation again is a resume: every configuration is already
+    # done, so there is nothing to compute and nothing is rewritten. -batch is
+    # not part of what defines the calculation, so leaving it out still matches.
+    local before after stamp
     before=$(cat "$tmp/$nxx/ENERGIES" 2>/dev/null)
-    if (cd "$tmp/$nxx" && PATH="$BIN:$PATH" sod_mace.sh -device cpu -cueq off -q >/dev/null 2>&1); then
-        fail_line "$label" "[rerun overwrote ENERGIES without -force]"
+    stamp=$(stat -c %Y "$tmp/$nxx/ENERGIES" 2>/dev/null)
+    out=$(cd "$tmp/$nxx" && PATH="$BIN:$PATH" sod_mace_run.sh -device cpu -cueq off 2>&1)
+    if [ $? -ne 0 ] || ! printf '%s' "$out" | grep -q "nothing left to compute"; then
+        fail_line "$label" "[an identical rerun was not resumed]"
+        printf '%s\n' "$out" | tail -3 | indent
+        mismatch=1
+    fi
+    after=$(cat "$tmp/$nxx/ENERGIES" 2>/dev/null)
+    if [ "$before" != "$after" ] || \
+       [ "$stamp" != "$(stat -c %Y "$tmp/$nxx/ENERGIES" 2>/dev/null)" ]; then
+        fail_line "$label" "[a finished level was rewritten by a resume]"
+        mismatch=1
+    fi
+
+    # A *different* calculation in the same place is not a resume, and is still
+    # refused: relaxed energies must never be mixed into single-point ones.
+    if (cd "$tmp/$nxx" && PATH="$BIN:$PATH" sod_mace_run.sh -device cpu -cueq off \
+        -relax -maxsteps 1 -q >/dev/null 2>&1); then
+        fail_line "$label" "[a relaxation run continued single-point energies]"
+        mismatch=1
+    fi
+
+    # Half a level: removing one configuration's energy must recompute exactly
+    # that one and leave the rest of the file as it was.
+    local kept
+    kept=$(grep -v '^[[:space:]]*1[[:space:]]' "$tmp/$nxx/ENERGIES")
+    printf '%s\n' "$kept" > "$tmp/$nxx/ENERGIES"
+    out=$(cd "$tmp/$nxx" && PATH="$BIN:$PATH" sod_mace_run.sh -device cpu -cueq off 2>&1)
+    if [ $? -ne 0 ] || ! printf '%s' "$out" | grep -q "already done"; then
+        fail_line "$label" "[a partly finished level was not resumed]"
+        printf '%s\n' "$out" | tail -3 | indent
         mismatch=1
     fi
     after=$(cat "$tmp/$nxx/ENERGIES" 2>/dev/null)
     if [ "$before" != "$after" ]; then
-        fail_line "$label" "[ENERGIES changed by a refused rerun]"
+        fail_line "$label" "[resuming one configuration changed the others]"
         mismatch=1
     fi
 
@@ -1546,11 +1906,11 @@ test_sod_mace() {
     # removes the stale file and proceeds.
     rm -f "$tmp/$nxx/ENERGIES"
     printf "1  0.0\n" > "$tmp/$nxx/ENTHALPIES"
-    if (cd "$tmp/$nxx" && PATH="$BIN:$PATH" sod_mace.sh -device cpu -cueq off -q >/dev/null 2>&1); then
+    if (cd "$tmp/$nxx" && PATH="$BIN:$PATH" sod_mace_run.sh -device cpu -cueq off -q >/dev/null 2>&1); then
         fail_line "$label" "[zero-pressure rerun ignored stale ENTHALPIES]"
         mismatch=1
     fi
-    out=$(cd "$tmp/$nxx" && PATH="$BIN:$PATH" sod_mace.sh -device cpu -cueq off -force -q 2>&1)
+    out=$(cd "$tmp/$nxx" && PATH="$BIN:$PATH" sod_mace_run.sh -device cpu -cueq off -force -q 2>&1)
     rc=$?
     if [ $rc -ne 0 ] || [ -f "$tmp/$nxx/ENTHALPIES" ]; then
         fail_line "$label" "[-force did not remove stale ENTHALPIES]"
@@ -1587,7 +1947,7 @@ test_sod_mace_relax() {
     for c in "$xdir/$nxx"/c*/; do
         [ -d "$c" ] || continue
         cp -r "$c" "$tmp/$nxx/" || true
-        # Drop any relaxed structure a previous sod_mace.sh run left in the
+        # Drop any relaxed structure a previous sod_mace_run.sh run left in the
         # example tree: copying it in would trip the result-file protection.
         rm -f "$tmp/$nxx/$(basename "${c%/}")"/relaxed.* \
               "$tmp/$nxx/$(basename "${c%/}")"/relaxed_*
@@ -1598,7 +1958,7 @@ test_sod_mace_relax() {
     # batch 2 over 4 structures guarantees the refill path actually fires.
     local mode rc out
     for mode in fixed refill; do
-        out=$(cd "$tmp/$nxx" && PATH="$BIN:$PATH" sod_mace.sh -device cpu -cueq off \
+        out=$(cd "$tmp/$nxx" && PATH="$BIN:$PATH" sod_mace_run.sh -device cpu -cueq off \
               -batch 2 -relax -batchmode "$mode" -maxsteps 20 -force -q 2>&1)
         rc=$?
         if [ $rc -ne 0 ]; then
@@ -1647,7 +2007,7 @@ test_sod_mace_relax() {
     # or cYY/relaxed.cif before doing any work.
     rm -f "$tmp/$nxx/ENERGIES"
     before=$(cat "$tmp/$nxx/MACE_RELAXATION.dat" 2>/dev/null)
-    out=$(cd "$tmp/$nxx" && PATH="$BIN:$PATH" sod_mace.sh -device cpu -cueq off \
+    out=$(cd "$tmp/$nxx" && PATH="$BIN:$PATH" sod_mace_run.sh -device cpu -cueq off \
           -batch 2 -relax -maxsteps 20 -q 2>&1)
     rc=$?
     after=$(cat "$tmp/$nxx/MACE_RELAXATION.dat" 2>/dev/null)
@@ -1667,7 +2027,7 @@ test_sod_mace_relax() {
     for i in $(seq 1 "$n"); do
         rm -f "$(printf "%s/%s/c%02d" "$tmp" "$nxx" "$i")/relaxed.cif"
     done
-    out=$(cd "$tmp/$nxx" && PATH="$BIN:$PATH" sod_mace.sh -device cpu -cueq off \
+    out=$(cd "$tmp/$nxx" && PATH="$BIN:$PATH" sod_mace_run.sh -device cpu -cueq off \
           -batch 2 -relax -maxsteps 20 -writerelaxed no -q 2>&1)
     rc=$?
     if [ $rc -ne 0 ]; then
@@ -1705,7 +2065,7 @@ test_sod_mace_relax() {
     fi
 
     # Without -relax there is no relaxed structure to suppress.
-    out=$(cd "$tmp/$nxx" && PATH="$BIN:$PATH" sod_mace.sh -device cpu -cueq off \
+    out=$(cd "$tmp/$nxx" && PATH="$BIN:$PATH" sod_mace_run.sh -device cpu -cueq off \
           -writerelaxed no -force -q 2>&1)
     if [ $? -eq 0 ] || ! printf '%s' "$out" | grep -q "writerelaxed only applies with relax"; then
         fail_line "$label" "[-writerelaxed no accepted without -relax]"
@@ -1748,8 +2108,8 @@ from ase import Atoms
 from nvalchemi.data import AtomicData, Batch
 from nvalchemi.models.base import NeighborConfig
 
-sys.path.insert(0, str(pathlib.Path(sys.argv[1]) / "pysod"))
-import mace_backend as mb
+sys.path.insert(0, sys.argv[1])
+import pysod.mace.backend as mb
 
 atoms = Atoms("HH", positions=[[0, 0, 0], [4, 0, 0]], cell=[10, 10, 10], pbc=True)
 data = AtomicData.from_atoms(atoms, device="cpu", dtype=torch.float32)
@@ -1780,7 +2140,7 @@ PYEOF
     for c in "$xdir/$nxx"/c*/; do
         [ -d "$c" ] || continue
         cp -r "$c" "$tmp/$nxx/" || true
-        # Drop any relaxed structure a previous sod_mace.sh run left in the
+        # Drop any relaxed structure a previous sod_mace_run.sh run left in the
         # example tree: copying it in would trip the result-file protection.
         rm -f "$tmp/$nxx/$(basename "${c%/}")"/relaxed.* \
               "$tmp/$nxx/$(basename "${c%/}")"/relaxed_*
@@ -1799,7 +2159,7 @@ PYEOF
     # Few steps: this checks the machinery and the direction of motion, not
     # convergence, which would be slow on CPU.
     local out rc
-    out=$(cd "$tmp/$nxx" && PATH="$BIN:$PATH" sod_mace.sh -device cpu -cueq off \
+    out=$(cd "$tmp/$nxx" && PATH="$BIN:$PATH" sod_mace_run.sh -device cpu -cueq off \
           -batch 2 -relax -relaxcell -lattice cub -maxsteps 15 -force -q 2>&1)
     rc=$?
     if [ $rc -ne 0 ]; then
@@ -1822,7 +2182,7 @@ PYEOF
         fail_line "$label" "[CELL: $check]"; mismatch=1
     fi
     rm -f "$tmp/$nxx/ENERGIES"
-    out=$(cd "$tmp/$nxx" && PATH="$BIN:$PATH" sod_mace.sh -device cpu -cueq off \
+    out=$(cd "$tmp/$nxx" && PATH="$BIN:$PATH" sod_mace_run.sh -device cpu -cueq off \
           -batch 2 -relax -relaxcell -lattice cub -maxsteps 15 -q 2>&1)
     if [ $? -eq 0 ] || ! printf '%s' "$out" | grep -q "CELL"; then
         fail_line "$label" "[rerun did not refuse existing CELL]"
@@ -1864,7 +2224,7 @@ PYEOF
     # Sign guard: a large target pressure must compress instead. FIRE2VariableCell
     # reads the cell force from batch.stress, so a target pressure that never
     # reaches the stored stress would silently expand here too.
-    out=$(cd "$tmp/$nxx" && PATH="$BIN:$PATH" sod_mace.sh -device cpu -cueq off \
+    out=$(cd "$tmp/$nxx" && PATH="$BIN:$PATH" sod_mace_run.sh -device cpu -cueq off \
           -batch 2 -relax -relaxcell -pressure 50 -maxsteps 15 -force -q 2>&1)
     if [ $? -ne 0 ]; then
         fail_line "$label" "[-pressure error]"
@@ -1942,12 +2302,12 @@ from types import SimpleNamespace
 
 import numpy as np
 
-sys.path.insert(0, str(pathlib.Path(sys.argv[1]) / "pysod"))
-import sod_mace
+sys.path.insert(0, sys.argv[1])
+import pysod.mace.run
 
 level = pathlib.Path(sys.argv[2])
 result = SimpleNamespace(cell=np.eye(3))
-sod_mace.write_cell_file(level, {1: result}, "cub", lambda message: None)
+pysod.mace.run.write_cell_file(level, {1: result}, "cub", lambda message: None)
 if (level / "CELL").exists():
     raise SystemExit("sparse MACE results wrote CELL")
 PYEOF
@@ -1986,7 +2346,7 @@ test_sod_mace_settings() {
     for c in "$xdir/$nxx"/c*/; do
         [ -d "$c" ] || continue
         cp -r "$c" "$tmp/$nxx/" || true
-        # Drop any relaxed structure a previous sod_mace.sh run left in the
+        # Drop any relaxed structure a previous sod_mace_run.sh run left in the
         # example tree: copying it in would trip the result-file protection.
         rm -f "$tmp/$nxx/$(basename "${c%/}")"/relaxed.* \
               "$tmp/$nxx/$(basename "${c%/}")"/relaxed_*
@@ -1996,7 +2356,7 @@ test_sod_mace_settings() {
 
     # Values chosen so the run is only explicable by the file having been read:
     # they are echoed verbatim into the ENERGIES provenance header.
-    cat > "$tmp/$nxx/mace_settings.yaml" <<'YAML'
+    cat > "$tmp/$nxx/mace_run_settings.yaml" <<'YAML'
 device: cpu
 cueq: off
 batch: 2
@@ -2008,10 +2368,10 @@ q: true
 YAML
 
     local mismatch=0 out rc
-    out=$(cd "$tmp/$nxx" && PATH="$BIN:$PATH" sod_mace.sh 2>&1)
+    out=$(cd "$tmp/$nxx" && PATH="$BIN:$PATH" sod_mace_run.sh 2>&1)
     rc=$?
     if [ $rc -ne 0 ]; then
-        fail_line "$label" "[sod_mace.sh error with settings file]"
+        fail_line "$label" "[sod_mace_run.sh error with settings file]"
         echo "$out" | tail -3 | indent
         fail=$((fail+1)); rm -rf "$tmp"; return
     fi
@@ -2025,8 +2385,8 @@ YAML
     esac
 
     # An unknown key must be rejected, not silently ignored.
-    echo "batchsize: 4" >> "$tmp/$nxx/mace_settings.yaml"
-    out=$(cd "$tmp/$nxx" && PATH="$BIN:$PATH" sod_mace.sh -force 2>&1)
+    echo "batchsize: 4" >> "$tmp/$nxx/mace_run_settings.yaml"
+    out=$(cd "$tmp/$nxx" && PATH="$BIN:$PATH" sod_mace_run.sh -force 2>&1)
     if [ $? -eq 0 ] || ! printf '%s' "$out" | grep -q "unknown option"; then
         fail_line "$label" "[unknown settings key not rejected]"
         mismatch=1
@@ -2346,7 +2706,7 @@ test_mcsod() {
         fail=$((fail+1)); rm -rf "$tmp"; return
     fi
 
-    # Run MC through the script so TEMPERATURES is looped outside mcsod
+    # Run the full temperature ladder through the MC wrapper
     out=$(cd "$tmp" && PATH="$BIN:$PATH" sod_mc.sh 2>&1)
     rc=$?
     if [ $rc -ne 0 ]; then
@@ -2429,7 +2789,7 @@ test_mcstat() {
         fail=$((fail+1)); rm -rf "$tmp"; return
     fi
 
-    # Run MC through the script so TEMPERATURES is looped outside mcsod
+    # Run the full temperature ladder through the MC wrapper
     out=$(cd "$tmp" && PATH="$BIN:$PATH" sod_mc.sh 2>&1)
     rc=$?
     if [ $rc -ne 0 ]; then
@@ -2586,6 +2946,294 @@ test_mcstat_vs_enum() {
         fail=$((fail+1))
     else
         fail_line "$label" "[max|dF|=$maxd eV at T=$maxT K over $npts temps exceeds tol $tol eV]"
+        fail=$((fail+1))
+    fi
+}
+
+test_gcstat_isolation() {
+    local label="Grand-canonical reruns use fresh inputs and preserve user files"
+    local tmp out
+    tmp=$(mktemp -d) || return 1
+    out=$(
+      {
+        set -e
+        export PATH="$BIN:$PATH"
+        cd "$tmp"
+        cp "$EX/example04/"{INSOD,SGO} .
+        for ndir in n00 n01; do
+            mkdir "$ndir"
+            cp "$EX/example04/$ndir/"{ENSEMBLE,ENERGIES} "$ndir/"
+            nconfig=$(sod_ensemble_config_count "$ndir/ENSEMBLE")
+            awk -v n="$nconfig" 'BEGIN {print 1; for (i=1; i<=n; i++) print 2}' > "$ndir/DATA"
+            cp "$ndir/DATA" "$ndir/SPECTRA"
+            printf '7\n' > "$ndir/XSPEC"
+        done
+        mkdir xrun
+        printf '# range\n0 1\n# mode\nmu 0\n# stress\n0\n' > xrun/INGC
+        printf '300\n' > xrun/TEMPERATURES
+        printf '8\n' > xrun/XSPEC
+        for name in ENERGIES_00 DATA_notes.txt SPEC_notes.txt ENSEMBLE_notes.txt; do
+            printf 'user file\n' > "xrun/$name"
+        done
+        (cd xrun && sod_gcstat.sh)
+        test -s xrun/ave_data.dat
+        awk '$1 == 8 {found=1} END {exit !found}' xrun/ave_spectra.dat
+        cp xrun/thermodynamics.dat first.dat
+
+        # Change the current input while the leftover staged name still exists.
+        for ndir in n00 n01; do
+            awk 'NF && $1 !~ /^#/ {print $1, $2+10}' "$ndir/ENERGIES" > "$ndir/new"
+            mv "$ndir/new" "$ndir/ENERGIES"
+        done
+        (cd xrun && sod_gcstat.sh)
+        if cmp -s first.dat xrun/thermodynamics.dat; then exit 1; fi
+        mkdir saved
+        cp xrun/*.dat saved/
+
+        # This composition lies outside the staged range. The compiled
+        # calculation detects that after opening its output files.
+        printf '# range\n0 1\n# mode\nx 0.9\n# stress\n0\n' > xrun/INGC
+        if (cd xrun && sod_gcstat.sh); then exit 1; fi
+        for result in saved/*.dat; do
+            cmp "$result" "xrun/${result##*/}"
+        done
+        for name in ENERGIES_00 DATA_notes.txt SPEC_notes.txt ENSEMBLE_notes.txt; do
+            grep -qx 'user file' "xrun/$name"
+        done
+        grep -qx 8 xrun/XSPEC
+        if compgen -G 'xrun/.sod-gcstat*' >/dev/null; then exit 1; fi
+      } 2>&1
+    )
+    if [ "$?" -eq 0 ]; then
+        pass_line "$label"
+        pass=$((pass+1))
+    else
+        fail_line "$label" "[grand-canonical staging check failed]"
+        printf '%s\n' "$out" | tail -12 | indent
+        fail=$((fail+1))
+    fi
+    rm -rf "$tmp"
+}
+
+test_gcstat_input_validation() {
+    local label="Grand-canonical low temperatures and DATA validation"
+    local tmp out
+    tmp=$(mktemp -d) || return 1
+    out=$(
+      {
+        set -e
+        cd "$tmp"
+        touch INSOD SGO
+        mkdir n00 n01 xrun saved
+        cat > n00/ENSEMBLE <<'EOF'
+Enumerated ensemble: 1 configurations; sum_degeneracies = 1
+2 A sites -> 0 B 2 A
+# Configuration Degeneracy B_positions
+1 1
+EOF
+        cat > n01/ENSEMBLE <<'EOF'
+Enumerated ensemble: 2 configurations; sum_degeneracies = 2
+2 A sites -> 1 B 1 A
+# Configuration Degeneracy B_positions
+1 1 1
+2 1 2
+EOF
+        printf '1 0\n' > n00/ENERGIES
+        printf '1 1\n2 2\n' > n01/ENERGIES
+        printf '2\n10 100\n' > n00/DATA
+        printf '2\n20 200\n30 300\n' > n01/DATA
+        printf '# range\n0 1\n# mode\nmu 0\n# stress\n0\n' > xrun/INGC
+        printf '10\n' > xrun/TEMPERATURES
+        (cd xrun && "$BIN/sod_gcstat.sh")
+        awk '$1=="10.0" && $2=="0.0000" && $3=="0.0000" && $4=="0.000000E+00" {ok=1}
+             END {exit !ok}' xrun/thermodynamics.dat
+        awk '/prob\(n,m,T\)/ {reading=1; next}
+             /^-+/ {reading=0}
+             reading && NF==7 {sum+=$6; rows++}
+             END {exit !(rows==3 && sum>0.999999 && sum<1.000001)}' xrun/probabilities.dat
+        awk '$1=="10.0" && $2==10 && $3==100 {finite=1}
+             $1=="Infinite" && $2==20 && $3==200 {limit=1}
+             END {exit !(finite && limit)}' xrun/ave_data.dat
+        cp xrun/*.dat saved/
+
+        for bad_temperature in 0 -10 NaN '10 20'; do
+          printf '%s\n' "$bad_temperature" > xrun/TEMPERATURES
+          if (cd xrun && "$BIN/sod_gcstat.sh") > error.log 2>&1; then exit 1; fi
+          grep -F 'TEMPERATURES line 1' error.log
+        done
+        printf '10\n' > xrun/TEMPERATURES
+        printf '# range\n0 1\n# mode\nmu NaN\n# stress\n0\n' > xrun/INGC
+        if (cd xrun && "$BIN/sod_gcstat.sh") > error.log 2>&1; then exit 1; fi
+        grep -Fi 'non-finite grand-canonical result' error.log
+        printf '# range\n0 1\n# mode\nmu 0\n# stress\n0\n' > xrun/INGC
+
+        printf '1\n20\n30\n' > n01/DATA
+        if (cd xrun && "$BIN/sod_gcstat.sh") > error.log 2>&1; then exit 1; fi
+        grep -F 'DATA_01 declares 1 columns. Expected 2' error.log
+
+        for bad_row in '20' '20 200 300' '20 NaN'; do
+          printf '2\n%s\n30 300\n' "$bad_row" > n01/DATA
+          if (cd xrun && "$BIN/sod_gcstat.sh") > error.log 2>&1; then exit 1; fi
+          grep -F 'DATA_01 configuration 1 must contain exactly 2 finite values' error.log
+        done
+        for result in saved/*.dat; do
+          cmp "$result" "xrun/${result##*/}"
+        done
+      } 2>&1
+    )
+    if [ "$?" -eq 0 ]; then
+        pass_line "$label"; pass=$((pass+1))
+    else
+        fail_line "$label" ""
+        printf '%s\n' "$out" | tail -12 | indent
+        fail=$((fail+1))
+    fi
+    rm -rf "$tmp"
+}
+
+test_gcstat_fixed_composition() {
+    local label="Grand-canonical fixed x matches the requested composition"
+    local tmp out
+    tmp=$(mktemp -d) || return 1
+    out=$(
+      {
+        set -e
+        cd "$tmp"
+        touch INSOD SGO
+        mkdir n00 n01 n02 xrun saved
+        degeneracies=(1 2 1)
+        positions=('' ' 1' ' 1 2')
+        for n in 0 1 2; do
+          deg="${degeneracies[n]}"
+          printf 'Enumerated ensemble: 1 configurations; sum_degeneracies = %s\n2 A sites -> %s B %s A\n# Configuration Degeneracy B_positions\n1 %s%s\n' \
+            "$deg" "$n" "$((2-n))" "$deg" "${positions[n]}" > "n0$n/ENSEMBLE"
+          printf '1 0\n' > "n0$n/ENERGIES"
+        done
+
+        check_probabilities() {
+          awk -v target="$1" -v p0="$2" -v p1="$3" -v p2="$4" '
+            function close_to(a,b) {return (a-b < 1e-8 && b-a < 1e-8)}
+            /Composition: x =/ {actual=$NF}
+            /prob\(n,m,T\)/ {reading=1; next}
+            /^-+/ {reading=0}
+            reading && NF==7 {p[$1]=$6; rows++}
+            END {exit !(rows==3 && close_to(actual,target) && close_to(p[0],p0) &&
+                        close_to(p[1],p1) && close_to(p[2],p2))}
+          ' xrun/probabilities.dat
+        }
+
+        printf '# range\n0 2\n# mode\nx 0.5\n# stress\n0\n' > xrun/INGC
+        printf '300\n' > xrun/TEMPERATURES
+        (cd xrun && "$BIN/sod_gcstat.sh")
+        check_probabilities 0.5 0.25 0.5 0.25
+
+        printf '1 2\n' > n01/ENERGIES
+        sed 's/x 0.5/x 0.3/' xrun/INGC > adjusted
+        mv adjusted xrun/INGC
+        printf '10\n' > xrun/TEMPERATURES
+        (cd xrun && "$BIN/sod_gcstat.sh")
+        check_probabilities 0.3 0.7 0 0.3
+        cp xrun/*.dat saved/
+
+        # At this temperature the chemical potential required near 0.5 eV
+        # cannot be represented accurately enough to achieve x=0.3.
+        printf '1 1\n' > n02/ENERGIES
+        printf '1e-20\n' > xrun/TEMPERATURES
+        if (cd xrun && "$BIN/sod_gcstat.sh") > error.log 2>&1; then exit 1; fi
+        grep -F 'could not match the requested composition' error.log
+        for result in saved/*.dat; do
+          cmp "$result" "xrun/${result##*/}"
+        done
+      } 2>&1
+    )
+    if [ "$?" -eq 0 ]; then
+        pass_line "$label"; pass=$((pass+1))
+    else
+        fail_line "$label" ""
+        printf '%s\n' "$out" | tail -12 | indent
+        fail=$((fail+1))
+    fi
+    rm -rf "$tmp"
+}
+
+# ── test_gcstat_ideal_limit ──────────────────────────────────────────────────
+# The T -> infinity limit is the polynomial solve with the Boltzmann factors set
+# to one. Two things that the linear renormalisation it replaced got wrong: a
+# strongly truncated range gave a negative probability (range 12..16 at x = 0.80
+# gave p(16) = -0.00936, satisfying both moment conditions, which is why nothing
+# caught it), and the full range is the self-test -- there the answer is the
+# binomial and q must come out as exactly x/(1-x).
+test_gcstat_ideal_limit() {
+    local label="$1" maindir="$EX/example05"
+    local tmp out q negatives total mean mismatch=0
+
+    if [ ! -f "$maindir/n16/ENERGIES" ]; then
+        skip_line "$label" "(example05 levels not available)"
+        skip=$((skip+1)); return
+    fi
+
+    tmp=$(mktemp -d)
+    cp "$maindir/INSOD" "$maindir/SGO" "$tmp/"
+    for i in $(seq 0 16); do
+        local ndir; ndir=$(sod_level_dir_by_number "$maindir" $i)
+        [ -n "$ndir" ] || continue
+        mkdir -p "$tmp/$ndir"
+        cp "$maindir/$ndir/ENSEMBLE" "$maindir/$ndir/ENERGIES" "$tmp/$ndir/" 2>/dev/null
+    done
+
+    # 1. The case that used to go negative.
+    mkdir -p "$tmp/xtrunc"
+    printf '# nsubsmin nsubsmax\n 12 16\n# x or mu\nx 0.80\n# stress\n0\n# v\n0 0 0\n# bm\n0 0 0\n' \
+        > "$tmp/xtrunc/INGC"
+    printf '1000\n' > "$tmp/xtrunc/TEMPERATURES"
+    out=$(cd "$tmp/xtrunc" && PATH="$BIN:$PATH" sod_gcstat.sh 2>&1)
+    if [ $? -ne 0 ]; then
+        fail_line "$label" "[sod_gcstat.sh failed on a truncated range]"
+        printf '%s\n' "$out" | tail -3 | indent
+        fail=$((fail+1)); rm -rf "$tmp"; return
+    fi
+    negatives=$(awk '/Ideal disorder limit/,0' "$tmp/xtrunc/probabilities.dat" |
+                awk 'NF>5 && $5 ~ /^-/ {n++} END {print n+0}')
+    if [ "$negatives" -ne 0 ]; then
+        fail_line "$label" "[$negatives negative probabilities in the ideal-disorder limit]"
+        mismatch=1
+    fi
+    # Normalised, and at the composition asked for: the two conditions the old
+    # construction met while going negative, so they are necessary not sufficient.
+    total=$(awk '/Ideal disorder limit/,0' "$tmp/xtrunc/probabilities.dat" |
+            awk 'NF>5 && $1 ~ /^[0-9]+$/ {s+=$5} END {printf "%.6f", s}')
+    mean=$(awk '/Ideal disorder limit/,0' "$tmp/xtrunc/probabilities.dat" |
+           awk 'NF>5 && $1 ~ /^[0-9]+$/ {s+=$1*$5} END {printf "%.4f", s/16}')
+    if [ "$total" != "1.000000" ] || [ "$mean" != "0.8000" ]; then
+        fail_line "$label" "[limit sums to $total at x = $mean, wanted 1.000000 and 0.8000]"
+        mismatch=1
+    fi
+
+    # 2. The full range, where the answer is analytic: q = x/(1-x) = 7 at x = 0.875.
+    mkdir -p "$tmp/xfull"
+    printf '# nsubsmin nsubsmax\n 0 16\n# x or mu\nx 0.875\n# stress\n0\n# v\n0 0 0\n# bm\n0 0 0\n' \
+        > "$tmp/xfull/INGC"
+    printf '1000\n' > "$tmp/xfull/TEMPERATURES"
+    out=$(cd "$tmp/xfull" && PATH="$BIN:$PATH" sod_gcstat.sh 2>&1)
+    q=$(printf '%s' "$out" | sed -n 's/.*Ideal-disorder q = exp(mu\/kT) = *//p' | tail -1)
+    if ! printf '%s' "$q" | awk '{exit !($1 > 6.9999 && $1 < 7.0001)}'; then
+        fail_line "$label" "[full range gave q = $q, wanted x/(1-x) = 7]"
+        mismatch=1
+    fi
+
+    # 3. An x outside the range has no solution, and is told so.
+    mkdir -p "$tmp/xbad"
+    sed 's/x 0.80/x 0.50/' "$tmp/xtrunc/INGC" > "$tmp/xbad/INGC"
+    printf '1000\n' > "$tmp/xbad/TEMPERATURES"
+    if (cd "$tmp/xbad" && PATH="$BIN:$PATH" sod_gcstat.sh >/dev/null 2>&1); then
+        fail_line "$label" "[an x outside the range was solved anyway]"
+        mismatch=1
+    fi
+
+    rm -rf "$tmp"
+    if [ $mismatch -eq 0 ]; then
+        pass_line "$label"; pass=$((pass+1))
+    else
         fail=$((fail+1))
     fi
 }
@@ -2964,6 +3612,11 @@ test_gqssod() {
         fail=$((fail+1)); rm -rf "$tmp"; return
     fi
 
+    if ! cmp -s "$ndir/wc_parameters.dat" "$tmp/$nxx/wc_parameters.dat"; then
+        fail_line "$label" "[wc_parameters.dat differs]"
+        fail=$((fail+1)); rm -rf "$tmp"; return
+    fi
+
     rm -rf "$tmp"
     pass_line "$label"; pass=$((pass+1))
 }
@@ -3103,12 +3756,24 @@ for ex in "$EX"/example0[2-9] "$EX"/example1[0-4]; do
     [ -d "$ex" ] && test_combsod "$(basename "$ex")" "$ex"
 done
 
+test_sod_sym_counts "Burnside: binary" example06 n001_001 24
+test_sod_sym_counts "Burnside: multinary" example11 n02_02_02 23
+test_sod_sym_counts "Burnside: multi-target" example12 n02_02 13
+test_sod_sym_counts "Burnside: >64-bit count" example18 n096 117506507430786971188320547209314740388796591493025338
+test_sod_sym_counts "Burnside: five substituents" example19 n08_08_08 64821635245788
+test_sod_sym_counts "Burnside: two multinary targets" example20 n01_01_01_01 114
+test_auto_symmetry "random sampling builds missing EQMATRIX"
+
 # ── genersod tests ────────────────────────────────────────────────────────────
 
 echo ""
 printf "genersod  (example01 FILER subdirectories)\n"
 printf "%s\n" "-------------------------------------------"
 
+test_regenerated_energy_inputs
+test_vasp_run_provenance
+test_job_sender_selection
+test_wrapper_help_and_quick_start
 test_genersod "example01/FILER1_gulp"    "$EX/example01/FILER1_gulp"    "n04/c01/input.gin"
 test_genersod "example01/FILER2_lammps"  "$EX/example01/FILER2_lammps"  "n04/c01/conf.data"
 test_genersod "example01/FILER11_vasp"   "$EX/example01/FILER11_vasp"   "n04/c01/POSCAR"
@@ -3132,8 +3797,10 @@ printf "CELL extractors  (complete-ensemble policy)\n"
 printf "%s\n" "-------------------------------------------"
 test_cell_completeness "VASP/GULP CELL requires complete ENSEMBLE"
 test_energy_enthalpy_extractors "VASP/GULP ENERGIES and ENTHALPIES"
+test_energy_collection_preserves_tables
 test_ensemble_v3_only "ENSEMBLE version 3 required everywhere"
-test_mace_result_protection "sod_mace result files protected before a run"
+test_mace_result_protection "sod_mace_run result files protected before a run"
+test_mace_run_resume        "a finished configuration is not computed twice"
 
 # ── statsod tests (canonical) ────────────────────────────────────────────────
 
@@ -3142,6 +3809,51 @@ printf "statsod  (canonical statistics)\n"
 printf "%s\n" "-------------------------------------------"
 
 test_stat "example05/n02 (energy+DATA+SPECTRA)" "$EX/example05/n02"
+
+# statsod used to size its averaging arrays from a fixed npointsmax = 800 while
+# reading npoints from the SPECTRA file itself, so a finer spectral grid wrote
+# past the end of them: a segmentation fault at 1001 points, and silent memory
+# corruption for anything in between. The arrays are allocated from the file now,
+# and this is the case that caught it.
+test_stat_long_spectrum() {
+    local label="$1"
+    local tmp; tmp=$(mktemp -d)
+    local npoints=1200 nconf=3
+
+    printf 'Enumerated ensemble: %d configurations; sum_degeneracies = 6\n' "$nconf" > "$tmp/ENSEMBLE"
+    printf '2 M sites -> 1 A 1 M\n' >> "$tmp/ENSEMBLE"
+    printf '# Configuration  Degeneracy  A_positions\n' >> "$tmp/ENSEMBLE"
+    printf '1  1  1\n2  2  2\n3  3  1\n' >> "$tmp/ENSEMBLE"
+    printf '1  -10.0\n2  -10.1\n3  -9.8\n' > "$tmp/ENERGIES"
+    printf '300.0\n' > "$tmp/TEMPERATURES"
+
+    # SPECTRA: npoints on line 1, then one row of npoints values per configuration.
+    {
+        printf '%d\n' "$npoints"
+        for m in $(seq 1 $nconf); do
+            awk -v n="$npoints" -v m="$m" 'BEGIN{
+                for (i = 1; i <= n; i++) printf "%.6f ", exp(-((i - 300*m)/40.0)^2);
+                printf "\n"}'
+        done
+    } > "$tmp/SPECTRA"
+    awk -v n="$npoints" 'BEGIN{for (i = 1; i <= n; i++) printf "%.4f\n", -50 + 0.1*i}' > "$tmp/XSPEC"
+
+    local out; out=$(cd "$tmp" && PATH="$BIN:$PATH" statsod 2>&1); local rc=$?
+    if [ $rc -ne 0 ]; then
+        fail_line "$label" "[statsod failed on a $npoints-point spectrum]"
+        printf '%s\n' "$out" | tail -4 | indent
+        fail=$((fail+1)); rm -rf "$tmp"; return
+    fi
+    local lines; lines=$(grep -c . "$tmp/ave_spectra.dat" 2>/dev/null || echo 0)
+    if [ "$lines" -ne "$((npoints + 1))" ]; then
+        fail_line "$label" "[ave_spectra.dat has $lines lines, expected $((npoints + 1))]"
+        fail=$((fail+1)); rm -rf "$tmp"; return
+    fi
+    rm -rf "$tmp"
+    pass_line "$label"; pass=$((pass+1))
+}
+
+test_stat_long_spectrum "a 1200-point spectrum, past the old fixed bound"
 test_stat "example16/n08 (8043 configs, T=0/1000/1e6 K)" "$EX/example16/n08"
 
 # ── cpmesod tests (Constrained Periodic Motif Expansion) ────────────────────────────────────
@@ -3154,6 +3866,26 @@ test_cpmesod "example15/cpmesod (n00-n03 low, n21-n24 high, target=n12)" "$EX/ex
 test_cpmesod_example17 "example17/cpmesod (n00-n03 low, n24-n27 high, target=n04, CPMEh)" "$EX/example17"
 
 # Incremental swap evaluator vs full recompute (delta == full(new) - full(old))
+label="CE swap energies through order six (all six-site states)"
+if [ ! -x "$BIN/test_ce_delta" ]; then
+    skip_line "$label" "(run make testbin to build the driver)"
+    skip=$((skip+1))
+elif "$BIN/test_ce_delta"; then
+    pass_line "$label"; pass=$((pass+1))
+else
+    fail_line "$label" ""; fail=$((fail+1))
+fi
+label="CE parent orbits, native site order and extensive feature sums"
+if [ ! -x "$BIN/test_ce_orbits" ]; then
+    skip_line "$label" "(run make testbin to build the driver)"
+    skip=$((skip+1))
+elif "$BIN/test_ce_orbits" "$ROOT/sgo/221.sgo" "$ROOT/sgo/001.sgo" &&
+        ! "$BIN/test_ce_orbits" "$ROOT/sgo/221.sgo" "$ROOT/sgo/001.sgo" alias >/dev/null 2>&1 &&
+        ! "$BIN/test_ce_orbits" "$ROOT/sgo/221.sgo" "$ROOT/sgo/001.sgo" collision >/dev/null 2>&1; then
+    pass_line "$label"; pass=$((pass+1))
+else
+    fail_line "$label" ""; fail=$((fail+1))
+fi
 test_cpme_delta_case "example15/cpme_delta (swap evaluator vs full)" "$EX/example15" "0 1 2 3 21 22 23 24"
 test_cpme_delta_case "example17/cpme_delta (swap evaluator vs full)" "$EX/example17" "0 1 2 3 4 24 25 26 27"
 
@@ -3191,14 +3923,34 @@ printf "gcstatsod  (grand-canonical statistics)\n"
 printf "%s\n" "-------------------------------------------"
 
 test_gcstat "example05/test_gcstat (n10-n16, x=0.875)" "$EX/example05" "test_gcstat"
+test_gcstat_isolation
+test_gcstat_input_validation
+test_gcstat_fixed_composition
+test_gcstat_ideal_limit "the ideal-disorder limit: positive, normalised, analytic"
 
 # ── sqssod tests (Special Quasirandom Structures) ────────────────────────────
+
+test_periodic_geometry() {
+    local label="$1" out
+    if [ ! -x "$BIN/test_periodic_geometry" ]; then
+        skip_line "$label" "(test_periodic_geometry not built — run 'make testbin')"
+        skip=$((skip+1)); return
+    fi
+    if out=$(bash "$ROOT/tests/periodic_geometry.sh" "$ROOT" 2>&1); then
+        pass_line "$label"; pass=$((pass+1))
+    else
+        fail_line "$label" ""
+        printf '%s\n' "$out" | tail -12 | indent
+        fail=$((fail+1))
+    fi
+}
 
 echo ""
 printf "sqssod  (Special Quasirandom Structures)\n"
 printf "%s\n" "-------------------------------------------"
 
 test_sqssod "example16/sqssod (n08, 8043 configs)" "$EX/example16" "n08"
+test_periodic_geometry "SQS/GQS minimum images in skewed cells"
 test_sqssod "example12/sqssod multitarget (n02_02)" "$EX/example12" "n02_02"
 test_sqssod_general "example10/sqssod multinary target" "$EX/example10" "n04_04" "E11" "Zr|Nb"
 test_sqssod_general "example14/sqssod multinary multitarget" "$EX/example14" "n01_01_01" "E11.*E12.*E22" "Ba|Mn"
@@ -3212,17 +3964,812 @@ printf "%s\n" "-------------------------------------------"
 
 test_gqssod "example16/gqssod (n08, T=0/1000/1e6 K)" "$EX/example16" "n08"
 
-# ── sod_mace tests (MACE machine-learning potential) ─────────────────────────
+# ── sod_mace_run tests (MACE machine-learning potential) ────────────────────
 
 echo ""
-printf "sod_mace  (MACE machine-learning potential)\n"
+printf "sod_mace_run  (MACE machine-learning potential)\n"
 printf "%s\n" "-------------------------------------------"
 
 test_mace_private_api "nvalchemi private APIs still present"
 test_sod_mace "example01/FILER0_mace (n04, CIF input, 4 configs)" "$EX/example01/FILER0_mace" "n04"
 test_sod_mace_relax "example01/FILER0_mace relax fixed vs refill parity" "$EX/example01/FILER0_mace" "n04"
 test_sod_mace_relaxcell "example01/FILER0_mace variable cell + CELL + pressure sign" "$EX/example01/FILER0_mace" "n04"
-test_sod_mace_settings "example01/FILER0_mace mace_settings.yaml" "$EX/example01/FILER0_mace" "n04"
+test_sod_mace_settings "example01/FILER0_mace mace_run_settings.yaml" "$EX/example01/FILER0_mace" "n04"
+
+# ── sod_mace_trainlocal tests ────────────────────────────────────────────────
+#
+# The scientific risk in this tool is not that a fit fails loudly -- it is that
+# labels attach to the wrong atoms, or that a validation split leaks, and the
+# run reports a beautiful MAE either way.  These tests aim at exactly that.
+#
+# The pipeline tests use deterministic synthetic data and never load a
+# foundation model.  Only test_trainlocal_mace and test_trainlocal_end_to_end
+# exercise real MACE, and they skip with a reason rather than substituting a
+# mock: a synthetic stand-in would prove nothing about MACE while letting the
+# suite report coverage it does not have.
+
+trainlocal_python() {
+    local py="${SOD_PYTHON:-python3}"
+    command -v "$py" >/dev/null 2>&1 || return 1
+    "$py" -c 'import numpy, ase' >/dev/null 2>&1 || return 1
+    printf '%s' "$py"
+}
+
+trainlocal_skip_reason() {
+    local py="${SOD_PYTHON:-python3}"
+    if ! command -v "$py" >/dev/null 2>&1; then
+        printf '(no python interpreter — set SOD_PYTHON)'
+    else
+        printf '(python numpy/ase stack not installed)'
+    fi
+}
+
+trainlocal_checkpoint() {
+    local checkpoint="${SOD_MACE_CHECKPOINT:-}"
+    # ~/.cache/mace also holds training data (mp_traj_combined.xyz, 594 MB),
+    # so "largest file" alone picks a dataset MACE cannot load.  mace-torch
+    # names a downloaded checkpoint after its URL with the punctuation
+    # stripped, which leaves every model ending in "model".
+    [ -n "$checkpoint" ] || checkpoint=$(ls -S "$HOME"/.cache/mace/* 2>/dev/null \
+        | grep -E 'model$' | head -1)
+    [ -n "$checkpoint" ] && [ -f "$checkpoint" ] && printf '%s' "$checkpoint"
+}
+
+# Run one Python check against pysod/ from a file. It must print "ok".
+trainlocal_check() {
+    local label="$1" script="$2" py out status
+    if ! py=$(trainlocal_python); then
+        skip_line "$label" "$(trainlocal_skip_reason)"
+        skip=$((skip+1)); return
+    fi
+    out=$("$py" "$script" "$ROOT" 2>&1); status=$?
+    if [ $status -ne 0 ] || ! printf '%s' "$out" | grep -q '^ok$'; then
+        fail_line "$label" ""
+        printf '%s\n' "$out" | grep -v -E 'Warning|warnings\.warn' | tail -8 | indent
+        fail=$((fail+1)); return
+    fi
+    pass_line "$label"; pass=$((pass+1))
+}
+
+test_confselect_strategies() { trainlocal_check "$1" "$ROOT/tests/confselect_strategies.py"; }
+test_confselect_resume()     { trainlocal_check "$1" "$ROOT/tests/confselect_resume.py"; }
+
+# sod_mace_finetune: the parts that need neither a GPU nor a model.  Training
+# itself is exercised by test_finetune_wrapper below.
+test_finetune_frames()    { trainlocal_check "$1" "$ROOT/tests/finetune_frames.py"; }
+test_finetune_splits()    { trainlocal_check "$1" "$ROOT/tests/finetune_splits.py"; }
+test_finetune_align()     { trainlocal_check "$1" "$ROOT/tests/finetune_align.py"; }
+test_finetune_discovery() { trainlocal_check "$1" "$ROOT/tests/finetune_discovery.py"; }
+
+# The wrapper end of sod_mace_finetune.sh: a real SODPROJECT, discovered through
+# bin/sod_common.sh, scanned through the installed-layout search.  'scan' loads
+# no model, so this runs anywhere the numpy/ase stack is present.
+test_finetune_wrapper() {
+    local label="$1" py tmp out
+    if ! py=$(trainlocal_python); then
+        skip_line "$label" "$(trainlocal_skip_reason)"
+        skip=$((skip+1)); return
+    fi
+    if ! "$py" -c 'import mace' >/dev/null 2>&1; then
+        skip_line "$label" "(mace-torch not installed)"
+        skip=$((skip+1)); return
+    fi
+    tmp=$(mktemp -d)
+    if ! "$py" - "$tmp" >/dev/null 2>&1 <<'PYFIXTURE'
+import sys
+from pathlib import Path
+
+import numpy as np
+from ase import Atoms
+from ase.calculators.singlepoint import SinglePointCalculator
+from ase.io import write
+
+root = Path(sys.argv[1]) / "project"
+(root / "n01").mkdir(parents=True)
+(root / "INSOD").write_text("# toy\n0\n")
+(root / "SGO").write_text("1\n")
+(root / "n01" / "ENSEMBLE").write_text(
+    "Enumerated ensemble: 4 configurations; sum_degeneracies = 8\n"
+    "4 1 sites -> 2 Li 2 Na\n"
+    "# Configuration  Degeneracy  Li_positions\n"
+    "1  2  1 2\n2  2  1 3\n3  2  2 4\n4  2  3 4\n")
+base = np.array([[0.0, 0, 0], [2.1, 0, 0], [0, 2.1, 0], [0, 0, 2.1]])
+for index in (1, 2):
+    rng = np.random.default_rng(index)
+    directory = root / "n01" / f"c{index:02d}"
+    directory.mkdir()
+    frames = []
+    for step in range(5):
+        atoms = Atoms("Li2Na2",
+                      positions=base + rng.normal(0, 0.2 / (step + 1), base.shape),
+                      cell=np.eye(3) * 6.0, pbc=True)
+        atoms.calc = SinglePointCalculator(
+            atoms, energy=-10.0 - step,
+            forces=rng.normal(0, 0.4 / (step + 1), base.shape))
+        frames.append(atoms)
+    write(directory / "traj.extxyz", frames)
+(root / "n01" / "c03").mkdir()
+PYFIXTURE
+    then
+        fail_line "$label" "[could not build the fixture]"
+        rm -rf "$tmp"; fail=$((fail+1)); return
+    fi
+
+    out=$(cd "$tmp/project" && PATH="$BIN:$PATH" SOD_PYTHON="$py" \
+              sod_mace_finetune.sh scan 2>&1)
+    if [ $? -ne 0 ]; then
+        fail_line "$label" "[sod_mace_finetune.sh scan failed]"
+        printf '%s\n' "$out" | grep -v -E 'Warning|warnings\.warn' | tail -6 | indent
+        rm -rf "$tmp"; fail=$((fail+1)); return
+    fi
+    # Two configurations have trajectories, one has nothing, and the ENSEMBLE
+    # says how many were enumerated: all three facts must reach the report.
+    if ! printf '%s' "$out" | grep -q '2 configuration(s) with usable DFT'; then
+        fail_line "$label" "[scan did not report the usable configurations]"
+        printf '%s\n' "$out" | tail -6 | indent
+        rm -rf "$tmp"; fail=$((fail+1)); return
+    fi
+    if ! printf '%s' "$out" | grep -q 'of 4 enumerated'; then
+        fail_line "$label" "[scan did not report the enumerated count]"
+        printf '%s\n' "$out" | tail -6 | indent
+        rm -rf "$tmp"; fail=$((fail+1)); return
+    fi
+    if ! printf '%s' "$out" | grep -q 'without usable DFT'; then
+        fail_line "$label" "[scan did not report the uncalculated configuration]"
+        printf '%s\n' "$out" | tail -6 | indent
+        rm -rf "$tmp"; fail=$((fail+1)); return
+    fi
+
+    # A -configs list narrows the candidates, and a level argument works from
+    # SODPROJECT the way it does for every other post-processing script.
+    printf 'n01/c01\n' > "$tmp/project/CONFSELECT"
+    out=$(cd "$tmp/project" && PATH="$BIN:$PATH" SOD_PYTHON="$py" \
+              sod_mace_finetune.sh scan n01 -configs CONFSELECT 2>&1)
+    if ! printf '%s' "$out" | grep -q '1 configuration(s) with usable DFT'; then
+        fail_line "$label" "[-configs did not restrict the candidate set]"
+        printf '%s\n' "$out" | tail -6 | indent
+        rm -rf "$tmp"; fail=$((fail+1)); return
+    fi
+
+    # Outside a SODPROJECT it must fail the same way every other wrapper does.
+    if (cd "$tmp" && PATH="$BIN:$PATH" SOD_PYTHON="$py" \
+            sod_mace_finetune.sh scan >/dev/null 2>&1); then
+        fail_line "$label" "[ran outside a SODPROJECT]"
+        rm -rf "$tmp"; fail=$((fail+1)); return
+    fi
+
+    rm -rf "$tmp"
+    pass_line "$label"; pass=$((pass+1))
+}
+
+# atomdata2peaks needs no numpy and no ase -- it is text in, text out -- so it
+# is checked with a plain interpreter, which is also the claim being tested.
+test_atomdata2peaks() {
+    local label="$1" py="${SOD_PYTHON:-python3}" out status
+    if ! command -v "$py" >/dev/null 2>&1; then
+        skip_line "$label" "(no python interpreter — set SOD_PYTHON)"
+        skip=$((skip+1)); return
+    fi
+    out=$("$py" "$ROOT/tests/atomdata2peaks.py" "$ROOT" 2>&1); status=$?
+    if [ $status -ne 0 ] || ! printf '%s' "$out" | grep -q '^ok$'; then
+        fail_line "$label" ""
+        printf '%s\n' "$out" | tail -8 | indent
+        fail=$((fail+1)); return
+    fi
+    pass_line "$label"; pass=$((pass+1))
+}
+
+# cif2sod is text in, text out: no numpy, no ase, no mace. Checking it with a
+# plain interpreter is also the claim being tested.
+# The average structure as a figure: the occupancies behind it, and that it
+# builds. Needs matplotlib, which is a [plots] extra rather than a requirement.
+test_plot_average() {
+    local label="$1" py="${SOD_PYTHON:-python3}" out status
+    if ! command -v "$py" >/dev/null 2>&1 || \
+       ! "$py" -c 'import matplotlib' >/dev/null 2>&1; then
+        skip_line "$label" "(matplotlib not installed)"
+        skip=$((skip+1)); return
+    fi
+    out=$("$py" "$ROOT/tests/plot_average.py" "$ROOT" 2>&1); status=$?
+    if [ $status -ne 0 ] || ! printf '%s' "$out" | grep -q '^ok$'; then
+        fail_line "$label" ""
+        printf '%s\n' "$out" | grep -v -E 'Warning|warnings\.warn' | tail -8 | indent
+        fail=$((fail+1)); return
+    fi
+    pass_line "$label"; pass=$((pass+1))
+}
+
+# pyproject.toml against the package it describes: version, subpackages, the
+# stdlib-only base, and no console scripts sneaking past the wrappers.
+test_packaging() {
+    local label="$1" py="${SOD_PYTHON:-python3}" out status
+    if ! command -v "$py" >/dev/null 2>&1; then
+        skip_line "$label" "(no python interpreter — set SOD_PYTHON)"
+        skip=$((skip+1)); return
+    fi
+    out=$("$py" "$ROOT/tests/pyproject_meta.py" "$ROOT" 2>&1); status=$?
+    if [ $status -ne 0 ] || ! printf '%s' "$out" | grep -q '^ok$'; then
+        fail_line "$label" ""
+        printf '%s\n' "$out" | tail -8 | indent
+        fail=$((fail+1)); return
+    fi
+    pass_line "$label"; pass=$((pass+1))
+}
+
+# thermodynamics.dat, the file at the end of the canonical chain. Text in,
+# objects out: no numpy, no model, nothing built.
+test_thermo_read() {
+    local label="$1" py="${SOD_PYTHON:-python3}" out status
+    if ! command -v "$py" >/dev/null 2>&1; then
+        skip_line "$label" "(no python interpreter — set SOD_PYTHON)"
+        skip=$((skip+1)); return
+    fi
+    out=$("$py" "$ROOT/tests/thermo_read.py" "$ROOT" 2>&1); status=$?
+    if [ $status -ne 0 ] || ! printf '%s' "$out" | grep -q '^ok$'; then
+        fail_line "$label" ""
+        printf '%s\n' "$out" | tail -8 | indent
+        fail=$((fail+1)); return
+    fi
+    pass_line "$label"; pass=$((pass+1))
+}
+
+# The projections behind an averaged geometry, against answers known by hand.
+# Synthetic input, so it needs no relaxed structures and no stack: stdlib only.
+test_geometry() {
+    local label="$1" py="${SOD_PYTHON:-python3}" out status
+    if ! command -v "$py" >/dev/null 2>&1; then
+        skip_line "$label" "(no python interpreter — set SOD_PYTHON)"
+        skip=$((skip+1)); return
+    fi
+    out=$("$py" "$ROOT/tests/geometry.py" "$ROOT" 2>&1); status=$?
+    if [ $status -ne 0 ] || ! printf '%s' "$out" | grep -q '^ok$'; then
+        fail_line "$label" ""
+        printf '%s\n' "$out" | tail -8 | indent
+        fail=$((fail+1)); return
+    fi
+    pass_line "$label"; pass=$((pass+1))
+}
+
+# CELL to DATA: the conversion, and the misalignment it exists to prevent. Text
+# in, text out, and the last part drives statsod through sod_stat.sh.
+test_cell2data() {
+    local label="$1" py="${SOD_PYTHON:-python3}" out status
+    if ! command -v "$py" >/dev/null 2>&1; then
+        skip_line "$label" "(no python interpreter — set SOD_PYTHON)"
+        skip=$((skip+1)); return
+    fi
+    out=$("$py" "$ROOT/tests/cell2data.py" "$ROOT" 2>&1); status=$?
+    if [ $status -ne 0 ] || ! printf '%s' "$out" | grep -q '^ok$'; then
+        fail_line "$label" ""
+        printf '%s\n' "$out" | tail -8 | indent
+        fail=$((fail+1)); return
+    fi
+    pass_line "$label"; pass=$((pass+1))
+}
+
+# pysod.run drives the compiled side through the wrappers. Needs a built tree,
+# and nothing else: no numpy, no ase, no model.
+test_run_compiled() {
+    local label="$1" py="${SOD_PYTHON:-python3}" out status
+    if ! command -v "$py" >/dev/null 2>&1; then
+        skip_line "$label" "(no python interpreter — set SOD_PYTHON)"
+        skip=$((skip+1)); return
+    fi
+    if [ ! -x "$BIN/combsod" ] || [ ! -x "$BIN/genersod" ]; then
+        skip_line "$label" "(combsod/genersod not built)"
+        skip=$((skip+1)); return
+    fi
+    out=$("$py" "$ROOT/tests/run_compiled.py" "$ROOT" 2>&1); status=$?
+    if [ $status -ne 0 ] || ! printf '%s' "$out" | grep -q '^ok$'; then
+        fail_line "$label" ""
+        printf '%s\n' "$out" | tail -8 | indent
+        fail=$((fail+1)); return
+    fi
+    pass_line "$label"; pass=$((pass+1))
+}
+
+test_cif2sod() {
+    local label="$1" py="${SOD_PYTHON:-python3}" out status
+    if ! command -v "$py" >/dev/null 2>&1; then
+        skip_line "$label" "(no python interpreter — set SOD_PYTHON)"
+        skip=$((skip+1)); return
+    fi
+    out=$("$py" "$ROOT/tests/cif2sod.py" "$ROOT" 2>&1); status=$?
+    if [ $status -ne 0 ] || ! printf '%s' "$out" | grep -q '^ok$'; then
+        fail_line "$label" ""
+        printf '%s\n' "$out" | tail -12 | indent
+        fail=$((fail+1)); return
+    fi
+    pass_line "$label"; pass=$((pass+1))
+}
+
+# sod2cif averages occupancies over the ensemble and writes a CIF: text in,
+# text out, so a plain interpreter is both enough and the claim being tested.
+# It does need bin/statsod, since it reads the weights statsod computes rather
+# than recomputing them -- which is the design, and so is worth exercising.
+test_sod2cif() {
+    local label="$1" py="${SOD_PYTHON:-python3}" out status
+    if ! command -v "$py" >/dev/null 2>&1; then
+        skip_line "$label" "(no python interpreter — set SOD_PYTHON)"
+        skip=$((skip+1)); return
+    fi
+    if [ ! -x "$ROOT/bin/statsod" ]; then
+        skip_line "$label" "(bin/statsod not built — run make all)"
+        skip=$((skip+1)); return
+    fi
+    out=$("$py" "$ROOT/tests/sod2cif.py" "$ROOT" 2>&1); status=$?
+    if [ $status -ne 0 ] || ! printf '%s' "$out" | grep -q '^ok$'; then
+        fail_line "$label" ""
+        printf '%s\n' "$out" | tail -12 | indent
+        fail=$((fail+1)); return
+    fi
+    pass_line "$label"; pass=$((pass+1))
+}
+
+# sod_vasp_nmr reads text and writes text -- no numpy, no ase -- so a plain
+# interpreter is both enough and the claim being tested.
+test_vasp_nmr() {
+    local label="$1" py="${SOD_PYTHON:-python3}" out status
+    if ! command -v "$py" >/dev/null 2>&1; then
+        skip_line "$label" "(no python interpreter — set SOD_PYTHON)"
+        skip=$((skip+1)); return
+    fi
+    out=$("$py" "$ROOT/tests/vasp_nmr.py" "$ROOT" 2>&1); status=$?
+    if [ $status -ne 0 ] || ! printf '%s' "$out" | grep -q '^ok$'; then
+        fail_line "$label" ""
+        printf '%s\n' "$out" | tail -12 | indent
+        fail=$((fail+1)); return
+    fi
+    pass_line "$label"; pass=$((pass+1))
+}
+
+# Resuming needs no numpy, no torch and no model, which is part of the claim:
+# a notebook cell re-executed after a kernel restart must be able to find out
+# that the work is done. Run with a plain interpreter for that reason.
+test_trainlocal_resume() {
+    local label="$1" py="${SOD_PYTHON:-python3}" out status
+    if ! command -v "$py" >/dev/null 2>&1; then
+        skip_line "$label" "(no python interpreter — set SOD_PYTHON)"
+        skip=$((skip+1)); return
+    fi
+    out=$("$py" "$ROOT/tests/trainlocal_resume.py" "$ROOT" 2>&1); status=$?
+    if [ $status -ne 0 ] || ! printf '%s' "$out" | grep -q '^ok$'; then
+        fail_line "$label" ""
+        printf '%s\n' "$out" | tail -8 | indent
+        fail=$((fail+1)); return
+    fi
+    pass_line "$label"; pass=$((pass+1))
+}
+
+test_trainlocal_atomdata()  { trainlocal_check "$1" "$ROOT/tests/trainlocal_atomdata.py"; }
+test_trainlocal_structure() { trainlocal_check "$1" "$ROOT/tests/trainlocal_structure.py"; }
+test_trainlocal_ridge()     { trainlocal_check "$1" "$ROOT/tests/trainlocal_ridge.py"; }
+test_trainlocal_grouping()  { trainlocal_check "$1" "$ROOT/tests/trainlocal_grouping.py"; }
+test_trainlocal_lowdata()   { trainlocal_check "$1" "$ROOT/tests/trainlocal_lowdata.py"; }
+
+# Save a bundle in one process, reload it in a genuinely fresh one.
+test_trainlocal_roundtrip() {
+    local label="$1" py tmp out
+    if ! py=$(trainlocal_python); then
+        skip_line "$label" "$(trainlocal_skip_reason)"
+        skip=$((skip+1)); return
+    fi
+    tmp=$(mktemp -d)
+    out=$("$py" "$ROOT/tests/trainlocal_save.py" "$ROOT" "$tmp" 2>&1)
+    if [ $? -ne 0 ] || ! printf '%s' "$out" | grep -q '^ok$'; then
+        fail_line "$label" "[could not save a bundle]"
+        printf '%s\n' "$out" | grep -v -E 'Warning|warnings\.warn' | tail -6 | indent
+        fail=$((fail+1)); rm -rf "$tmp"; return
+    fi
+    out=$("$py" "$ROOT/tests/trainlocal_load.py" "$ROOT" "$tmp" 2>&1)
+    if [ $? -ne 0 ] || ! printf '%s' "$out" | grep -q '^ok$'; then
+        fail_line "$label" ""
+        printf '%s\n' "$out" | grep -v -E 'Warning|warnings\.warn' | tail -6 | indent
+        fail=$((fail+1)); rm -rf "$tmp"; return
+    fi
+    rm -rf "$tmp"
+    pass_line "$label"; pass=$((pass+1))
+}
+
+# The wrapper must resolve pysod in both layouts, and help must cost nothing.
+test_trainlocal_wrapper() {
+    local label="$1" tmp out py mismatch=0
+    if ! py=$(trainlocal_python); then
+        skip_line "$label" "$(trainlocal_skip_reason)"
+        skip=$((skip+1)); return
+    fi
+    # The wrappers probe their own dependencies even for -h.
+    if ! "$py" -c 'import torch, mace' >/dev/null 2>&1; then
+        skip_line "$label" "(python MACE stack not installed)"
+        skip=$((skip+1)); return
+    fi
+    tmp=$(mktemp -d)
+    touch "$tmp/INSOD" "$tmp/SGO"
+
+    out=$(cd "$tmp" && PATH="$BIN:$PATH" timeout 120 sod_mace_trainlocal.sh train -h 2>&1)
+    if ! printf '%s' "$out" | grep -q "usage: sod_mace_trainlocal.sh train"; then
+        fail_line "$label" "[train -h did not print usage]"; mismatch=1
+    fi
+    out=$(cd "$tmp" && PATH="$BIN:$PATH" timeout 120 sod_mace_confselect.sh -h 2>&1)
+    if ! printf '%s' "$out" | grep -q "usage: sod_mace_confselect.sh"; then
+        fail_line "$label" "[confselect -h did not print usage]"; mismatch=1
+    fi
+    # A budget is not optional: choosing "some" configurations means nothing.
+    if (cd "$tmp" && PATH="$BIN:$PATH" timeout 120 sod_mace_confselect.sh >/dev/null 2>&1); then
+        fail_line "$label" "[confselect ran with no budget]"; mismatch=1
+    fi
+    # -n and -fraction say the same thing two ways, so one on the command line
+    # must replace the other from the settings file rather than collide with it.
+    # A level and a FILER value have to exist, or the run stops on one of those
+    # before it ever reaches the budget.
+    mkdir -p "$tmp/n01"
+    printf '# FILER\n0\n' > "$tmp/INSOD"
+    printf 'selection:\n  fraction: 0.10\n' > "$tmp/mace_confselect_settings.yaml"
+    out=$(cd "$tmp" && PATH="$BIN:$PATH" timeout 120 sod_mace_confselect.sh -n 2 2>&1)
+    # Getting as far as "no cYY folders" proves the budget was accepted; the
+    # empty level is what stops it next.
+    if ! printf '%s' "$out" | grep -q "no cYY"; then
+        fail_line "$label" "[-n did not override fraction from the settings file]"
+        printf '%s\n' "$out" | tail -2 | indent
+        mismatch=1
+    fi
+    printf 'selection:\n  fraction: 0.10\n  n: 20\n' > "$tmp/mace_confselect_settings.yaml"
+    out=$(cd "$tmp" && PATH="$BIN:$PATH" timeout 120 sod_mace_confselect.sh 2>&1)
+    if ! printf '%s' "$out" | grep -q "sets both n and fraction"; then
+        fail_line "$label" "[a settings file setting both n and fraction was accepted]"
+        printf '%s\n' "$out" | tail -2 | indent
+        mismatch=1
+    fi
+    rm -rf "$tmp/mace_confselect_settings.yaml" "$tmp/n01"
+    : > "$tmp/INSOD"
+    out=$(cd "$tmp" && PATH="$BIN:$PATH" timeout 120 sod_mace_trainlocal.sh predict -h 2>&1)
+    if ! printf '%s' "$out" | grep -q "usage: sod_mace_trainlocal.sh predict"; then
+        fail_line "$label" "[predict -h did not print usage]"; mismatch=1
+    fi
+    if (cd "$tmp" && PATH="$BIN:$PATH" timeout 120 sod_mace_trainlocal.sh train -out x -bogus >/dev/null 2>&1); then
+        fail_line "$label" "[an unknown option was accepted]"; mismatch=1
+    fi
+    # Outside a SODPROJECT it must fail like every other wrapper.
+    if (cd /tmp && PATH="$BIN:$PATH" timeout 120 sod_mace_trainlocal.sh train -out x >/dev/null 2>&1); then
+        fail_line "$label" "[ran outside a SODPROJECT]"; mismatch=1
+    fi
+
+    # The installed layout: bin/*.sh beside lib/sod/pysod/, as make install lays it out.
+    mkdir -p "$tmp/inst/bin" "$tmp/inst/lib/sod/pysod"
+    cp "$BIN/sod_mace_trainlocal.sh" "$BIN/sod_mace_confselect.sh" \
+       "$BIN/sod_mace_run.sh" "$BIN/sod_common.sh" "$tmp/inst/bin/"
+    cp -r "$ROOT"/pysod/. "$tmp/inst/lib/sod/pysod/"
+    local tools=(sod_mace_trainlocal sod_mace_confselect)
+    if "$py" -c 'import nvalchemi' >/dev/null 2>&1; then
+        tools+=(sod_mace_run)
+    fi
+    for tool in "${tools[@]}"; do
+        out=$(cd "$tmp" && timeout 120 "$tmp/inst/bin/$tool.sh" -h 2>&1)
+        printf '%s' "$out" | grep -q "usage: $tool.sh" || {
+            out=$(cd "$tmp" && timeout 120 "$tmp/inst/bin/$tool.sh" train -h 2>&1); }
+        if ! printf '%s' "$out" | grep -q "usage: $tool.sh"; then
+            fail_line "$label" "[installed layout did not resolve pysod for $tool]"
+            printf '%s\n' "$out" | tail -4 | indent
+            mismatch=1
+        fi
+    done
+    # pysod is a package now, so an install that copies only the top level would
+    # leave the source tree working and the installed tree broken. Importing a
+    # submodule from the installed copy alone is what catches that.
+    out=$(cd "$tmp" && PYTHONPATH="$tmp/inst/lib/sod" "$py" -c \
+        "import pysod.mace.selection, pysod.mace.readout, pysod.structures; print('ok')" 2>&1)
+    if ! printf '%s' "$out" | grep -q '^ok$'; then
+        fail_line "$label" "[installed pysod is not importable as a package]"
+        printf '%s\n' "$out" | tail -3 | indent
+        mismatch=1
+    fi
+    rm -rf "$tmp"
+
+    if [ $mismatch -eq 0 ]; then
+        pass_line "$label"; pass=$((pass+1))
+    else
+        fail=$((fail+1))
+    fi
+}
+
+# Real MACE: the symmetries a descriptor must obey, and the element check.
+test_trainlocal_mace() {
+    local label="$1" py checkpoint out
+    if ! py=$(trainlocal_python) || ! "$py" -c 'import torch, mace' >/dev/null 2>&1; then
+        skip_line "$label" "(python MACE stack not installed)"
+        skip=$((skip+1)); return
+    fi
+    if ! checkpoint=$(trainlocal_checkpoint); then
+        skip_line "$label" "(no cached MACE checkpoint — set SOD_MACE_CHECKPOINT)"
+        skip=$((skip+1)); return
+    fi
+    if [ ! -f "$EX/example01/FILER0_mace/n04/c01/configuration.cif" ]; then
+        skip_line "$label" "(missing example01/FILER0_mace structures)"
+        skip=$((skip+1)); return
+    fi
+    out=$("$py" "$ROOT/tests/trainlocal_mace.py" "$ROOT" "$checkpoint" 2>&1)
+    if [ $? -ne 0 ] || ! printf '%s' "$out" | grep -q '^ok$'; then
+        fail_line "$label" ""
+        printf '%s\n' "$out" | grep -v -E 'Warning|warnings\.warn' | tail -8 | indent
+        fail=$((fail+1)); return
+    fi
+    pass_line "$label"; pass=$((pass+1))
+}
+
+# End to end: discovery over levels with different cYY padding, coverage into a
+# wholly unlabelled level, input preservation, overwrite refusal, and a
+# standalone prediction that reproduces the training run without any labels.
+test_trainlocal_end_to_end() {
+    local label="$1" py checkpoint tmp out before after files stamp mismatch=0
+    if ! py=$(trainlocal_python) || ! "$py" -c 'import torch, mace' >/dev/null 2>&1; then
+        skip_line "$label" "(python MACE stack not installed)"
+        skip=$((skip+1)); return
+    fi
+    if ! checkpoint=$(trainlocal_checkpoint); then
+        skip_line "$label" "(no cached MACE checkpoint — set SOD_MACE_CHECKPOINT)"
+        skip=$((skip+1)); return
+    fi
+    if [ ! -d "$EX/example01/FILER0_mace/n04" ]; then
+        skip_line "$label" "(missing example01/FILER0_mace)"
+        skip=$((skip+1)); return
+    fi
+
+    tmp=$(mktemp -d)
+    if ! "$py" "$ROOT/tests/trainlocal_project.py" "$EX/example01/FILER0_mace" "$tmp" >/dev/null 2>&1; then
+        fail_line "$label" "[could not build the test project]"
+        fail=$((fail+1)); rm -rf "$tmp"; return
+    fi
+    before=$(cd "$tmp" && md5sum n04/c01/ATOMDATA n04/c01/configuration.cif)
+
+    out=$(cd "$tmp" && SOD_PYTHON="$py" PATH="$BIN:$PATH" timeout 3600 \
+        sod_mace_trainlocal.sh train -out runs/a -checkpoint "$checkpoint" \
+        -device cpu -property test_shift -units ppm 2>&1)
+    if [ $? -ne 0 ]; then
+        fail_line "$label" "[training failed]"
+        printf '%s\n' "$out" | grep -v -E 'Warning|warnings\.warn' | tail -6 | indent
+        fail=$((fail+1)); rm -rf "$tmp"; return
+    fi
+
+    # Every selected configuration gets a file, including the entirely
+    # unlabelled n02 level: coverage is complete or reported, never quietly partial.
+    files=$(ls "$tmp"/n04/c*/ATOMDATA_PRED "$tmp"/n02/c*/ATOMDATA_PRED 2>/dev/null | wc -l)
+    if [ "$files" -ne 15 ]; then
+        fail_line "$label" "[expected 15 ATOMDATA_PRED files, found $files]"; mismatch=1
+    fi
+    after=$(cd "$tmp" && md5sum n04/c01/ATOMDATA n04/c01/configuration.cif)
+    if [ "$before" != "$after" ]; then
+        fail_line "$label" "[an input file was modified]"; mismatch=1
+    fi
+
+    # The same command again is a resume, not a repeat: the run is reported as
+    # done, and nothing in it is rewritten. 3600 s above, 60 here -- reusing a
+    # run must not describe a single configuration, let alone load a model.
+    stamp=$(stat -c %Y "$tmp/runs/a/model/bundle.json" 2>/dev/null)
+    out=$(cd "$tmp" && SOD_PYTHON="$py" PATH="$BIN:$PATH" timeout 60 \
+        sod_mace_trainlocal.sh train -out runs/a -checkpoint "$checkpoint" \
+        -device cpu -property test_shift -units ppm 2>&1)
+    if [ $? -ne 0 ] || ! printf '%s' "$out" | grep -q "nothing to do"; then
+        fail_line "$label" "[an identical run was not resumed]"
+        printf '%s\n' "$out" | tail -4 | indent
+        mismatch=1
+    elif [ "$stamp" != "$(stat -c %Y "$tmp/runs/a/model/bundle.json" 2>/dev/null)" ]; then
+        fail_line "$label" "[resuming rewrote the saved model]"; mismatch=1
+    fi
+
+    # Different settings in the same place are a different result, and refused.
+    out=$(cd "$tmp" && SOD_PYTHON="$py" PATH="$BIN:$PATH" timeout 600 \
+        sod_mace_trainlocal.sh train -out runs/a -checkpoint "$checkpoint" \
+        -device cpu -nopredict 2>&1)
+    if [ $? -eq 0 ] || ! printf '%s' "$out" | grep -q "already exists"; then
+        fail_line "$label" "[an existing run directory was overwritten]"; mismatch=1
+    fi
+
+    mkdir -p "$tmp/labels"
+    for f in "$tmp"/n04/c*/ATOMDATA; do [ -f "$f" ] && mv "$f" "$tmp/labels/$(basename "$(dirname "$f")")"; done
+    out=$(cd "$tmp" && SOD_PYTHON="$py" PATH="$BIN:$PATH" timeout 3600 \
+        sod_mace_trainlocal.sh predict -trained runs/a/model -out runs/p \
+        -predictions ATOMDATA_PRED2 -device cpu 2>&1)
+    if [ $? -ne 0 ]; then
+        fail_line "$label" "[standalone prediction failed]"
+        printf '%s\n' "$out" | grep -v -E 'Warning|warnings\.warn' | tail -6 | indent
+        mismatch=1
+    else
+        out=$("$py" "$ROOT/tests/trainlocal_agree.py" "$tmp" 2>&1)
+        if ! printf '%s' "$out" | grep -q '^ok$'; then
+            fail_line "$label" "[predict did not reproduce the training run]"
+            printf '%s\n' "$out" | tail -4 | indent
+            mismatch=1
+        fi
+        # predict resumes on the same terms as train: same bundle, same
+        # configurations, same output name -- so the second call is free.
+        stamp=$(stat -c %Y "$tmp/runs/p/training_manifest.json" 2>/dev/null)
+        out=$(cd "$tmp" && SOD_PYTHON="$py" PATH="$BIN:$PATH" timeout 60 \
+            sod_mace_trainlocal.sh predict -trained runs/a/model -out runs/p \
+            -predictions ATOMDATA_PRED2 -device cpu 2>&1)
+        if [ $? -ne 0 ] || ! printf '%s' "$out" | grep -q "nothing to do"; then
+            fail_line "$label" "[an identical prediction run was not resumed]"
+            printf '%s\n' "$out" | tail -4 | indent
+            mismatch=1
+        elif [ "$stamp" != "$(stat -c %Y "$tmp/runs/p/training_manifest.json" 2>/dev/null)" ]; then
+            fail_line "$label" "[resuming rewrote the prediction manifest]"; mismatch=1
+        fi
+    fi
+    rm -rf "$tmp"
+
+    if [ $mismatch -eq 0 ]; then
+        pass_line "$label"; pass=$((pass+1))
+    else
+        fail=$((fail+1))
+    fi
+}
+
+
+# ── sod_mace_trainlocal tests (per-atom property from sparse DFT labels) ─────
+
+echo ""
+printf "per-atom properties  (confselect, trainlocal, atomdata2peaks)\n"
+printf "%s\n" "-------------------------------------------"
+
+test_confselect_strategies  "selection budgets, and coverage that covers"
+test_confselect_resume      "a finished selection resumes; a different one is refused"
+test_trainlocal_atomdata    "ATOMDATA parsing, sparse and strict"
+test_trainlocal_structure   "structure/label atom-order contract"
+test_trainlocal_ridge       "ridge vs an independent reference fit"
+test_trainlocal_grouping    "grouped splits; held-out labels stay out"
+test_trainlocal_lowdata     "low-data policy and degenerate fits"
+test_trainlocal_resume      "a finished run resumes; a different one is refused"
+test_trainlocal_roundtrip   "bundle round trip and checkpoint identity"
+test_trainlocal_wrapper     "wrappers, help, and installed layout"
+test_trainlocal_mace        "real MACE: translation/rotation/permutation"
+test_trainlocal_end_to_end  "end to end: coverage, protection, predict"
+test_atomdata2peaks         "ATOMDATA to PEAKS, and rows that stay aligned"
+
+# ── project setup (sod_cif2sod) ─────────────────────────────────────────────
+
+echo ""
+printf "project setup  (sod_cif2sod)\n"
+printf "%s\n" "-------------------------------------------"
+
+test_cif2sod                "CIF to INSOD/SGO: site counts, x, and refusals"
+test_run_compiled           "the compiled side, driven from Python"
+test_thermo_read            "statsod's tables, including every committed one"
+test_cell2data              "CELL to DATA to <a>, and rows that stay aligned"
+test_packaging              "pyproject.toml describes the package it ships"
+
+# ── average structure (sod_sod2cif) ─────────────────────────────────────────
+
+echo ""
+printf "average structure  (sod_sod2cif)\n"
+printf "%s\n" "-------------------------------------------"
+
+test_sod2cif                "orbit average vs 10626 explicit configurations"
+test_geometry               "metric and displacement projections, and site symmetry"
+test_plot_average           "the average structure drawn, occupancies and all"
+
+# ── calculator output readers ───────────────────────────────────────────────
+
+echo ""
+printf "calculator output  (sod_vasp_nmr)\n"
+printf "%s\n" "-------------------------------------------"
+
+test_vasp_nmr               "VASP shieldings to ATOMDATA, and atom order"
+
+# ── sod_mace_finetune tests (fine-tuning MACE on a study's own DFT) ──────────
+
+echo ""
+printf "fine-tuning  (sod_mace_finetune)\n"
+printf "%s\n" "-------------------------------------------"
+
+test_finetune_frames        "frame sampling keeps the endpoints and thins"
+test_finetune_splits        "folds partition by configuration, not by frame"
+test_finetune_align         "energy alignment and rank correlation"
+test_finetune_discovery     "DFT discovery: absent, unfinished, complete"
+test_finetune_wrapper       "wrapper, scan report, and -configs"
+
+test_cefit() {
+    local mode="$1" label="$2" py="${SOD_PYTHON:-python3}" out
+    if ! command -v "$py" >/dev/null 2>&1; then
+        skip_line "$label" "(no Python interpreter)"
+        skip=$((skip+1)); return
+    fi
+    if [ "$mode" != scan ] && ! "$py" -c 'import numpy' >/dev/null 2>&1; then
+        skip_line "$label" "(NumPy unavailable)"
+        skip=$((skip+1)); return
+    fi
+    if out=$("$py" "$ROOT/tests/cefit.py" "$ROOT" "$mode" 2>&1); then
+        pass_line "$label"; pass=$((pass+1))
+    else
+        fail_line "$label" ""
+        printf '%s\n' "$out" | tail -12 | indent
+        fail=$((fail+1))
+    fi
+}
+
+echo ""
+printf "cluster expansion fitting\n"
+printf "%s\n" "-------------------------------------------"
+test_cefit scan "CE scan joins sparse energies and reports missing selections"
+label="CE Monte Carlo wrapper, exact energies and larger repeat cell"
+ce_python="${SOD_PYTHON:-python3}"
+if ! command -v "$ce_python" >/dev/null 2>&1; then
+    skip_line "$label" "(no Python interpreter for the test oracle)"
+    skip=$((skip+1))
+elif ce_output=$("$ce_python" "$ROOT/tests/ce_mc.py" "$ROOT" "$BIN" 2>&1); then
+    pass_line "$label"; pass=$((pass+1))
+else
+    fail_line "$label" ""
+    printf '%s\n' "$ce_output" | tail -12 | indent
+    fail=$((fail+1))
+fi
+label="CE temperature-dependent interactions, trajectories and sidecar validation"
+if ! command -v "$ce_python" >/dev/null 2>&1; then
+    skip_line "$label" "(no Python interpreter for the test oracle)"
+    skip=$((skip+1))
+elif ce_output=$("$ce_python" "$ROOT/tests/ce_mc_temperature.py" "$ROOT" "$BIN" 2>&1); then
+    pass_line "$label"; pass=$((pass+1))
+else
+    fail_line "$label" ""
+    printf '%s\n' "$ce_output" | tail -12 | indent
+    fail=$((fail+1))
+fi
+label="CE SRO free energy, uncertainty and ladder validation"
+if ! command -v "$ce_python" >/dev/null 2>&1; then
+    skip_line "$label" "(no Python interpreter for the test oracle)"
+    skip=$((skip+1))
+elif ce_output=$("$ce_python" "$ROOT/tests/ce_mcstat.py" "$ROOT" "$BIN" 2>&1); then
+    pass_line "$label"; pass=$((pass+1))
+else
+    fail_line "$label" ""
+    printf '%s\n' "$ce_output" | tail -12 | indent
+    fail=$((fail+1))
+fi
+label="CE fixed-temperature coupling free energy and ladder validation"
+if ! command -v "$ce_python" >/dev/null 2>&1; then
+    skip_line "$label" "(no Python interpreter for the test oracle)"
+    skip=$((skip+1))
+elif ce_output=$("$ce_python" "$ROOT/tests/ce_coupling.py" "$ROOT" "$BIN" 2>&1); then
+    pass_line "$label"; pass=$((pass+1))
+else
+    fail_line "$label" ""
+    printf '%s\n' "$ce_output" | tail -12 | indent
+    fail=$((fail+1))
+fi
+label="CE finite-size heat-capacity peaks and scan validation"
+if ! command -v "$ce_python" >/dev/null 2>&1; then
+    skip_line "$label" "(no Python interpreter for the test oracle)"
+    skip=$((skip+1))
+elif ce_output=$("$ce_python" "$ROOT/tests/ce_critical.py" "$ROOT" "$BIN" 2>&1); then
+    pass_line "$label"; pass=$((pass+1))
+else
+    fail_line "$label" ""
+    printf '%s\n' "$ce_output" | tail -12 | indent
+    fail=$((fail+1))
+fi
+label="CE probe histograms, exact enumeration and snapshots"
+if ! command -v "$ce_python" >/dev/null 2>&1; then
+    skip_line "$label" "(no Python interpreter for the test oracle)"
+    skip=$((skip+1))
+elif ce_output=$("$ce_python" "$ROOT/tests/mc_environments.py" "$ROOT" "$BIN" 2>&1); then
+    pass_line "$label"; pass=$((pass+1))
+else
+    fail_line "$label" ""
+    printf '%s\n' "$ce_output" | tail -12 | indent
+    fail=$((fail+1))
+fi
+label="CPME pair means from online observations and saved visit counts"
+if ! command -v "$ce_python" >/dev/null 2>&1; then
+    skip_line "$label" "(no Python interpreter for the test oracle)"
+    skip=$((skip+1))
+elif ce_output=$("$ce_python" "$ROOT/tests/cpme_observables.py" "$ROOT" "$BIN" 2>&1); then
+    pass_line "$label"; pass=$((pass+1))
+else
+    fail_line "$label" ""
+    printf '%s\n' "$ce_output" | tail -12 | indent
+    fail=$((fail+1))
+fi
+test_cefit solver "CE weighted fit, composition offsets and unresolved interactions"
+test_cefit batch "CE compiled features recover known interactions on native occupations"
+test_cefit workflow "CE cross-validation and compiled model reload on a doubled cell"
 
 # ── summary ───────────────────────────────────────────────────────────────────
 

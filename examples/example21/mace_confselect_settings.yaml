@@ -1,0 +1,23 @@
+# mace_confselect_settings.yaml — options for sod_mace_confselect.sh
+#
+# Every key is optional and mirrors a command-line option; anything given on the
+# command line overrides this file. The budget may live here or on the command
+# line, but exactly one of n or fraction must be set somewhere.
+
+data:
+  structure: configuration.cif   # default: from the INSOD FILER value
+  elements: Sn                   # whose environments to cover; omit for every atom
+
+foundation:
+  model: medium-0b2
+  device: auto
+
+selection:
+  strategy: coverage             # coverage | stratified | random | degeneracy
+  fraction: 0.10                 # or: n: 53
+  include: endmembers            # always calculate the pure end compositions
+  seed: 42
+
+output:
+  selection: CONFSELECT
+  cache: descriptors.npz         # so a rerun at another budget is instant

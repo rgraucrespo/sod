@@ -1,6 +1,6 @@
 project = "SOD"
 author = "Ricardo Grau-Crespo and co-authors"
-release = "0.92"
+release = "0.93"
 
 extensions = []
 templates_path = ["_templates"]

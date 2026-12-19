@@ -25,7 +25,8 @@ by an ensemble of ordered supercell configurations. Its main tasks are:
 - **Energy and property extraction** from calculated results
 - **Statistical-mechanical analysis** in canonical and grand-canonical ensembles
 - **Constrained Periodic Motif Expansion (CPME)** effective Hamiltonian fitting from ab initio training data
-- **Monte Carlo (MC)** sampling of configuration space at finite temperature using the CPME Hamiltonian
+- **Cluster expansion (CE)** effective Hamiltonian fitting for binary site disorder
+- **Monte Carlo (MC)** sampling of configuration space at finite temperature with either CPME or CE
 - **Special Quasirandom Structures (SQS)** identification for optimized short-range order
 - **Thermal averaging** of pair correlations (GQS)
 
@@ -51,6 +52,8 @@ A standard SOD calculation proceeds as follows:
 
 1. Prepare the input files describing the parent structure, symmetry, and
    substitutional disorder pattern (``INSOD``, ``SGO``) — :doc:`enumeration`.
+   Starting from a CIF that already states the disorder, ``sod_cif2sod.sh``
+   writes both — :doc:`cif2sod`.
 2. Run ``sod_comb.sh`` to enumerate symmetry-inequivalent configurations.
 3. If calculator input files are needed, ``sod_comb.sh`` invokes ``genersod``
    automatically.  To regenerate them after changing ``FILER`` or a template,
@@ -78,9 +81,10 @@ The release build provides the following core executables:
   Metropolis-sampled ENSEMBLE files when sampling metadata is present
 - ``gcstatsod``: performs grand-canonical statistical-mechanical analysis
 - ``cpmesod``: fits a periodic motif expansion Hamiltonian and evaluates energies
-- ``mcsod``: explores configuration space via Metropolis Monte Carlo using the
-  CPME Hamiltonian, one temperature per run
-- ``mcstatsod``: thermodynamic integration over the Monte Carlo temperatures
+- ``mcsod``: explores configuration space via Metropolis Monte Carlo with
+  the Hamiltonian selected in ``INMC``
+- ``mcstatsod``: thermodynamic integration over CPME or CE samples and
+  analysis of CE heat-capacity peaks
 - ``randomsod``: draws uniform random configurations without evaluating energies
 - ``sqssod`` / ``gqssod``: identify Special and Generalized Quasirandom Structures
 - ``invertENSEMBLE``: post-processes or transforms ``ENSEMBLE`` data
@@ -103,9 +107,16 @@ called from a particular level of the project tree; those marked
    * - Script
      - Call from
      - What it does
+   * - ``sod_cif2sod.sh``
+     - anywhere
+     - Writes ``INSOD`` and ``SGO`` from a disordered CIF, for a supercell you
+       choose (:doc:`cif2sod`)
    * - ``sod_comb.sh``
      - ``SODPROJECT/``
      - Enumeration, and generation of calculator input files
+   * - ``sod_sym.sh``
+     - ``SODPROJECT/`` or below
+     - Symmetry files and exact orbit counts without enumeration
    * - ``sod_gener.sh``
      - ``SODPROJECT/``
      - Regenerates input files from an existing ``ENSEMBLE``, skipping the
@@ -114,15 +125,23 @@ called from a particular level of the project tree; those marked
      - ``SODPROJECT/`` or ``nXX/``
      - Extract energies, cells and other results from calculator output
        (:doc:`calculators`)
-   * - ``sod_mace.sh``
+   * - ``sod_mace_run.sh``
      - ``SODPROJECT/`` or ``nXX/``
      - Evaluates or relaxes the configurations with MACE (:doc:`mace`)
+   * - ``sod_cell2data.sh``
+     - ``SODPROJECT/`` or ``nXX/``
+     - Turns each level's ``CELL`` of relaxed cell parameters into the ``DATA``
+       file ``sod_stat.sh`` averages (:doc:`thermodynamics`)
    * - ``sod_stat.sh``
      - ``SODPROJECT/`` or ``nXX/``
      - Canonical statistical mechanics (:doc:`thermodynamics`)
    * - ``sod_gcstat.sh``
      - ``x???/``
      - Grand-canonical statistical mechanics (:doc:`thermodynamics`)
+   * - ``sod_atomdata2peaks.sh``
+     - ``SODPROJECT/`` or ``nXX/``
+     - Turns per-atom ``ATOMDATA``/``ATOMDATA_PRED`` values into a level's
+       ``PEAKS`` (:doc:`trainlocal`)
    * - ``sod_p2s.sh``
      - folder holding ``PEAKS``
      - Broadens peak lists into spectra for ensemble averaging
@@ -134,13 +153,19 @@ called from a particular level of the project tree; those marked
      - SQS scoring and GQS thermal averaging (:doc:`sqs_gqs`)
    * - ``sod_cpme.sh``
      - ``SODPROJECT/``
-     - Fits and evaluates the CPME Hamiltonian (:doc:`cpme_mc`)
+     - Fits and evaluates the CPME Hamiltonian (:ref:`mc-cpme`)
+   * - ``sod_cefit.sh``
+     - ``SODPROJECT/`` or ``nXX/``
+     - Scans, cross-validates and fits a binary cluster expansion (:ref:`mc-ce`)
    * - ``sod_mc.sh``
      - ``SODPROJECT/``
-     - Monte Carlo sampling with the CPME Hamiltonian (:doc:`cpme_mc`)
+     - Monte Carlo sampling with CPME or CE (:doc:`cpme_mc`)
+   * - ``sod_mcobs.sh``
+     - ``nXX/MCT_TTTK/CPMEx/``
+     - Pair correlations and Warren–Cowley from saved CPME visits (:doc:`cpme_mc`)
    * - ``sod_mcstat.sh``
      - ``nXX/``
-     - Thermodynamic integration over the ``MCT_*K/CPMEx/`` Monte Carlo outputs
+     - Thermodynamic integration over CPME or CE Monte Carlo outputs (:doc:`cpme_mc`)
 
 Directory conventions
 ---------------------

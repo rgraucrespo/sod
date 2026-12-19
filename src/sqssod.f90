@@ -23,6 +23,8 @@ program sqssod
   use insod_reader,    only: insod_t, parse_insod => read_insod
   use ensemble_io,     only: parse_ensemble => read_ensemble
   use config_sampling, only: load_eqmatrix_all
+  use cluster_geometry, only: read_cluster_cif, read_cluster_cutoffs
+  use cluster_geometry, only: distance_matrix, canonical_instances
   implicit none
 
   ! ================================================================
@@ -141,7 +143,7 @@ program sqssod
   ! ================================================================
   ! Main program
   ! ================================================================
-  write (*, '(A)') "SOD (Site-Occupancy Disorder) version 0.92 - sqssod"
+  write (*, '(A)') "SOD (Site-Occupancy Disorder) version 0.93 - sqssod"
 
   call read_insqs()
   call read_insod_model()
@@ -186,27 +188,7 @@ contains
       stop 1
     end if
 
-    read (iu, *)
-    read (iu, *) max_order
-    if (max_order < 2 .or. max_order > max_k_param) then
-      write (*, '(a,i0,a,i0)') " Error: MaxOrder must be 2..", max_k_param, &
-        ", got ", max_order
-      stop 1
-    end if
-
-    read (iu, *)
-    read (iu, *)
-    cutoff_r = 0.0_real64
-    read (iu, *) (cutoff_r(k), k = 2, max_order)
-
-    read (iu, *)
-    read (iu, *)
-    weight_k = 0.0_real64
-    read (iu, *) (weight_k(k), k = 2, max_order)
-
-    read (iu, *)
-    read (iu, *)
-    read (iu, *) omega, eps_tol
+    call read_cluster_cutoffs(iu, max_order, cutoff_r, weight_k, omega, eps_tol)
 
     ! Optional trailing line: n_top_sqs (0 = rank and list all configurations).
     ! Older INSQS files without this line default to n_top_default. Blank and
@@ -313,64 +295,11 @@ contains
   ! ================================================================
   subroutine read_supercell_cif()
     implicit none
-    integer :: iu, ios, iat, t, loc, sp, n_this
-    character(len=512) :: line
-    character(len=20) :: label, typesym
+    integer :: iat, t, loc, sp, n_this
     character(len=10) :: target_sym
-    real(real64) :: fx, fy, fz
     character(len=10) :: all_sym(natmax)
     real(real64) :: all_frac(natmax, 3)
-    logical :: in_atoms
-
-    iu = 22
-    open (unit=iu, file="supercell.cif", status='old', IOSTAT=ios)
-    if (ios /= 0) then
-      write (*, *) "Error: supercell.cif not found. Run combsod first."
-      stop 1
-    end if
-
-    sc_a = 0.0_real64; sc_b = 0.0_real64; sc_c = 0.0_real64
-    sc_alpha = 90.0_real64; sc_beta = 90.0_real64; sc_gamma = 90.0_real64
-    nat_total = 0
-    in_atoms = .false.
-
-    do
-      read (iu, '(A)', IOSTAT=ios) line
-      if (ios /= 0) exit
-      line = adjustl(line)
-
-      if (.not. in_atoms) then
-        if (index(line, '_cell_length_a') == 1) then
-          read (line(15:), *) sc_a
-        else if (index(line, '_cell_length_b') == 1) then
-          read (line(15:), *) sc_b
-        else if (index(line, '_cell_length_c') == 1) then
-          read (line(15:), *) sc_c
-        else if (index(line, '_cell_angle_alpha') == 1) then
-          read (line(18:), *) sc_alpha
-        else if (index(line, '_cell_angle_beta') == 1) then
-          read (line(17:), *) sc_beta
-        else if (index(line, '_cell_angle_gamma') == 1) then
-          read (line(18:), *) sc_gamma
-        else if (index(line, '_atom_site_fract_z') == 1) then
-          in_atoms = .true.
-        end if
-      else
-        if (len_trim(line) == 0) exit
-        read (line, *, IOSTAT=ios) label, typesym, fx, fy, fz
-        if (ios /= 0) exit
-        nat_total = nat_total + 1
-        if (nat_total > natmax) then
-          write (*, '(a,i0)') " Error: too many atoms in supercell.cif; natmax=", natmax
-          stop 1
-        end if
-        all_sym(nat_total) = adjustl(typesym)
-        all_frac(nat_total, 1) = fx
-        all_frac(nat_total, 2) = fy
-        all_frac(nat_total, 3) = fz
-      end if
-    end do
-    close (iu)
+    call read_cluster_cif(sc_a, sc_b, sc_c, sc_alpha, sc_beta, sc_gamma, all_sym, all_frac, nat_total)
 
     allocate (npos_t(ntarget), atini_t(ntarget), atfin_t(ntarget), site_offset(ntarget))
 
@@ -501,22 +430,7 @@ contains
   ! ================================================================
   subroutine compute_distances()
     implicit none
-    integer :: ia, ja
-    real(real64) :: df(3), dr(3), dd
-
-    allocate (distmat(ndis, ndis))
-    distmat = 0.0_real64
-
-    do ia = 1, ndis
-      do ja = ia + 1, ndis
-        df(:) = tcoords(ia, :) - tcoords(ja, :)
-        df(:) = df(:) - nint(df(:))
-        dr = matmul(cellvec, df)
-        dd = sqrt(sum(dr**2))
-        distmat(ia, ja) = dd
-        distmat(ja, ia) = dd
-      end do
-    end do
+    call distance_matrix(cellvec, tcoords, distmat)
 
     if (ndis > 1) then
       write (*, '(a,f8.4,a)') " > Distances: min = ", &
@@ -535,56 +449,23 @@ contains
   ! ================================================================
   subroutine generate_pair_orbits()
     implicit none
-    integer :: ia, ja, iop, a, b, tmp, m, n_temp
-    integer, allocatable :: temp_i(:), temp_j(:)
-    logical :: is_canonical, is_dup
+    integer :: ia, ja, m, n_temp
+    integer, allocatable :: instances(:,:)
 
     allocate (pair_orbits(max_pair_orbits_param))
-    allocate (temp_i(nop), temp_j(nop))
+    allocate (instances(2,nop))
     n_pair_orbits = 0
 
     do ia = 1, ndis - 1
       do ja = ia + 1, ndis
         if (distmat(ia, ja) > cutoff_r(2) + dist_tol) cycle
 
-        is_canonical = .true.
-        do iop = 1, nop
-          a = eqm_all(ia, iop)
-          b = eqm_all(ja, iop)
-          if (a > b) then
-            tmp = a; a = b; b = tmp
-          end if
-          if (pair_lex_lt(a, b, ia, ja)) then
-            is_canonical = .false.
-            exit
-          end if
-        end do
-        if (.not. is_canonical) cycle
-
-        n_temp = 0
-        do iop = 1, nop
-          a = eqm_all(ia, iop)
-          b = eqm_all(ja, iop)
-          if (a > b) then
-            tmp = a; a = b; b = tmp
-          end if
-
-          if (abs(distmat(a, b) - distmat(ia, ja)) > 1.0e-5_real64) then
+        call canonical_instances([ia, ja], eqm_all, instances, n_temp)
+        if (n_temp == 0) cycle
+        do m = 1, n_temp
+          if (abs(distmat(instances(1,m), instances(2,m)) - distmat(ia,ja)) > 1.0e-5_real64) then
             write (*, '(a)') " Error: EQMATRIX does not preserve pair distances."
             stop 1
-          end if
-
-          is_dup = .false.
-          do m = 1, n_temp
-            if (temp_i(m) == a .and. temp_j(m) == b) then
-              is_dup = .true.
-              exit
-            end if
-          end do
-          if (.not. is_dup) then
-            n_temp = n_temp + 1
-            temp_i(n_temp) = a
-            temp_j(n_temp) = b
           end if
         end do
 
@@ -600,17 +481,17 @@ contains
           allocate (pair_orbits(n_pair_orbits)%site_i(2 * n_temp))
           allocate (pair_orbits(n_pair_orbits)%site_j(2 * n_temp))
           do m = 1, n_temp
-            pair_orbits(n_pair_orbits)%site_i(m) = temp_i(m)
-            pair_orbits(n_pair_orbits)%site_j(m) = temp_j(m)
-            pair_orbits(n_pair_orbits)%site_i(n_temp + m) = temp_j(m)
-            pair_orbits(n_pair_orbits)%site_j(n_temp + m) = temp_i(m)
+            pair_orbits(n_pair_orbits)%site_i(m) = instances(1,m)
+            pair_orbits(n_pair_orbits)%site_j(m) = instances(2,m)
+            pair_orbits(n_pair_orbits)%site_i(n_temp + m) = instances(2,m)
+            pair_orbits(n_pair_orbits)%site_j(n_temp + m) = instances(1,m)
           end do
         else
           pair_orbits(n_pair_orbits)%n_inst = n_temp
           allocate (pair_orbits(n_pair_orbits)%site_i(n_temp))
           allocate (pair_orbits(n_pair_orbits)%site_j(n_temp))
-          pair_orbits(n_pair_orbits)%site_i(1:n_temp) = temp_i(1:n_temp)
-          pair_orbits(n_pair_orbits)%site_j(1:n_temp) = temp_j(1:n_temp)
+          pair_orbits(n_pair_orbits)%site_i(1:n_temp) = instances(1,1:n_temp)
+          pair_orbits(n_pair_orbits)%site_j(1:n_temp) = instances(2,1:n_temp)
         end if
 
         pair_orbits(n_pair_orbits)%target_i = target_of_site(pair_orbits(n_pair_orbits)%site_i(1))
@@ -620,7 +501,7 @@ contains
       end do
     end do
 
-    deallocate (temp_i, temp_j)
+    deallocate (instances)
 
     call assign_pair_families()
     call sort_pair_order()
@@ -1226,15 +1107,5 @@ contains
     res = key(ia) < key(ib) .or. (key(ia) == key(ib) .and. ia < ib)
   end function idx_before
 
-  logical function pair_lex_lt(a1, a2, b1, b2) result(res)
-    implicit none
-    integer, intent(in) :: a1, a2, b1, b2
-    res = .false.
-    if (a1 < b1) then
-      res = .true.
-    else if (a1 == b1 .and. a2 < b2) then
-      res = .true.
-    end if
-  end function pair_lex_lt
 
 end program sqssod

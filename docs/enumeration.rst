@@ -28,21 +28,19 @@ Symmetry data without enumeration
 
 ::
 
-   sod_comb.sh -eqmatrix-only
+   sod_sym.sh
 
-stops after the symmetry analysis, writing ``supercell.cif``, ``EQMATRIX`` and
-``OPERATORS`` but no ``ENSEMBLE``, and exits successfully.
+generates ``supercell.cif``, ``EQMATRIX``, ``OPERATORS`` and ``OUTSYM``, but no
+``ENSEMBLE``. ``OUTSYM`` gives the exact number of symmetry-independent
+configurations for each composition in ``INSOD``, using Burnside's lemma.
 
-Use it when the supercell is too large to enumerate but the symmetry data is
-wanted on its own.  ``sod_random.sh -sym on`` folds its draws onto symmetry
-orbits and so requires an ``EQMATRIX``, and a plain ``sod_comb.sh`` cannot
-supply one at those sizes: on example18, C(192,96) is about 3x10^17
-configurations, and combsod writes the three files in under a second before
-aborting in the allocator with ``problem too large for SOD``.  The data was
-therefore obtainable only as the by-product of a run that failed.  The files
-are identical either way -- the flag changes only where combsod stops -- and
-the ``INSOD`` substitution counts are still validated, so a level that exceeds
-the available sites is still rejected.
+Use it when enumeration is infeasible, or simply to inspect symmetry before
+enumerating. On example18, C(192,96) is about 3.61x10^56, while ``OUTSYM``
+reports 117506507430786971188320547209314740388796591493025338 orbits.
+``sod_comb.sh`` invokes ``sod_sym.sh`` first; other workflows needing
+``EQMATRIX`` generate it automatically when missing. The older
+``sod_comb.sh -eqmatrix-only`` is retained as an alias. Invalid substitution
+counts are rejected before orbit counting.
 
 .. _insod:
 
@@ -259,6 +257,24 @@ inequivalent ones to standard output, and writes:
    One folder per substitution level, and inside it one folder per
    inequivalent configuration, holding that configuration's calculator input
    (:doc:`calculators`).  Nothing is generated when ``FILER = -1``.
+
+When ``sod_comb.sh`` or ``sod_gener.sh`` reruns with an existing ``ENERGIES``
+table, it records checksums of the existing ensemble and generated inputs
+before changing them. If those files change, ``sod_stat.sh`` refuses the old
+table and names a changed file. Identical reruns keep the table usable.
+The record stays in ``.sod-energy-inputs`` beside ``ENERGIES``.
+
+Recalculate the affected configurations before replacing ``ENERGIES``. If
+the verified replacement is byte-for-byte identical to the old table, remove
+``.sod-energy-inputs`` in that level after confirming the recalculation. Tables
+without a matching record remain readable as unverified. The record detects
+changes to files already present at regeneration. Verifying which inputs an
+external calculator used requires records from the calculator run.
+
+From Python, ``pysod.run.gener(level)`` checks the calculator inputs expected for
+the selected configurations. It regenerates them if a file is missing or older
+than the ensemble, project inputs, molecule files or calculator template.
+Other files such as ``OUTCAR`` do not count as evidence of generation.
 
 .. _ensemble-format:
 

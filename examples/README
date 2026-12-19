@@ -30,10 +30,14 @@ each FILER*/ subdirectory holds its own INSOD with the appropriate FILER value.
 
 - example02:         Al/Fe substitution in magnetite Fe3O4 (1×1×1 cubic spinel unit cell,
                     space group Fd-3m). Al substitutions from 0 to 16 across 24 mixed-occupancy
-                    Fe sites (8 tetrahedral + 16 octahedral) are enumerated (FILER=-1); the
-                    n04/ folder contains the ENSEMBLE for the 4-substitution case (99 inequivalent
-                    configurations). The complexity arises because the substituted species (Fe)
-                    occupies two structurally distinct sites.
+                    Fe sites (8 tetrahedral + 16 octahedral) are enumerated (FILER=0), and every
+                    level's ENSEMBLE is committed: n04 has 97 inequivalent configurations of
+                    10626, n16 has 4222 of 735471. The complexity arises because the substituted
+                    species (Fe) occupies two structurally distinct sites, which is also what
+                    makes the average structure informative here. cation_inversion.ipynb works
+                    n16 -- Fe8Al16O32, eight FeAl2O4 formula units -- end to end: MACE energies
+                    for all 4222 configurations (committed in n16/ENERGIES) and the equilibrium
+                    tetrahedral/octahedral cation distribution against temperature.
 
 - example03:         Fe/Sb disorder in a 2×2×2 supercell of rutile FeSbO4 (space group P4_2/mnm).
                     Starting from a generic MO2 parent structure, 8 M(IV) sites are replaced
@@ -43,12 +47,14 @@ each FILER*/ subdirectory holds its own INSOD with the appropriate FILER value.
                     See Grau-Crespo et al. Chem. Mater. 2004:
                     https://pubs.acs.org/doi/abs/10.1021/cm035271y
 
-- example04:         Al/Fe substitution in a 2×2×2 supercell of LaFeO3 perovskite (space group
-                    Pnma). 4 Al substitutions in 8 Fe sites give 6 inequivalent configurations.
-                    GULP input files (FILER=1) using the Bush et al. potential (inline in
-                    template_input.gin). The x250 folder provides an INGC file for
-                    grand-canonical analysis (x=0.25); ENERGIES files are not pre-committed
-                    and must be obtained by running GULP on the generated configurations.
+- example04:         Al/Fe substitution in a 2×2×2 supercell of LaFeO3 perovskite (cubic
+                    approximation, space group Pm-3m). All nine compositions are enumerated
+                    (nsubs = 0:8, FILER=0): 22 inequivalent configurations standing for all
+                    2^8 = 256 arrangements. MACE energies with atoms and cell relaxed are
+                    committed, so nothing has to be recomputed to use it.
+                    mixing_enthalpy.ipynb is the worked notebook — enumerate, compute,
+                    average canonically, plot the enthalpy of mixing — and x250 holds the
+                    grand-canonical counterpart at x=0.25. See example04/README.
 
 - example05:         Zr/Sn substitution in the La2Sn2O7–La2Zr2O7 solid solution (pyrochlore,
                     space group Fd-3m, 1×1×1 unit cell). INSOD enumerates all compositions
@@ -61,12 +67,12 @@ each FILER*/ subdirectory holds its own INSOD with the appropriate FILER value.
                     statistics (sod_stat.sh) and grand-canonical NMR spectra averaging
                     (sod_gcstat.sh) with stress-volume correction. See x250 and x750.
 
-- example06:         Li/Mg substitution coupled with an H vacancy in a 2×2×2 supercell of
+- example06:         Li/Mg substitution coupled with an H vacancy in a 3×3×3 supercell of
                     rutile MgH2 (space group P4_2/mnm, #136). The charge-neutral defect pair
                     Li+/H-vacancy is enumerated as a multi-species substitution: sptarget: 1 2,
-                    nsubs: 1 (Li on Mg), 1 (%H vacancy). 9 inequivalent configurations from
-                    512 total (16 Mg x 32 H). VASP input files (FILER=11) generated; INCAR,
-                    KPOINTS and POTCAR must be supplied by the user.
+                    nsubs: 1 (Li on Mg), 1 (%H vacancy). 24 inequivalent configurations from
+                    5832 total (54 Mg x 108 H), in n001_001/. VASP input files (FILER=11)
+                    are generated; INCAR, KPOINTS and POTCAR must be supplied by the user.
 
 - example07:         Fe vacancies in maghemite (gamma-Fe2O3) starting from the P4(3)32 cubic
                     structure (space group 212, a=8.344 A). A 1×1×3 supercell has 12 vacant
@@ -177,3 +183,26 @@ each FILER*/ subdirectory holds its own INSOD with the appropriate FILER value.
                     using species-resolved pair probabilities up to 6.0 Å, and the
                     best sampled SQS (configuration c09367) is written as a CIF with
                     sod_gener.sh -choose 9367 (FILER=0).
+
+- example20:         Molecules and vacancies together on multi-nary target sites:
+                    (MA,FA)Pb(I,Br)3 with Schottky vacancies, 2×2×2 supercell of cubic
+                    perovskite Pm-3m (8 A-sites, 24 halide sites). Both targets carry two
+                    substituent species plus a remaining species, and between them use all
+                    three occupancy kinds genersod understands: the A-site is "@FA %VA @MA"
+                    (1 formamidinium, 1 vacancy, 6 methylammonium — so even the remaining
+                    species is a molecule) and the halide site is "Br %VX I" (1 Br, 1
+                    vacancy, 22 I). 114 inequivalent configurations from 30912 total, in
+                    n01_01_01_01/, each written as an 88-atom VASP POSCAR (FILER=11), the
+                    two vacancies contributing no atoms. Contrast with example06 (vacancy on
+                    a binary target) and example08 (molecule on a binary target).
+
+- example21:         Per-atom properties: La2(Zr,Sn)2O7 pyrochlore, the same Zr/Sn solid
+                    solution as example05 but regenerated with FILER=0, so every cYY/ holds
+                    a configuration.cif, and shipped with per-atom 119Sn NMR chemical shifts
+                    in nXX/cYY/ATOMDATA. The worked example for sod_mace_confselect.sh
+                    (choosing which configurations to calculate) and sod_mace_trainlocal.sh
+                    (learning a per-atom property from sparse labels): 531 configurations
+                    across n00-n16, 530 of them labelled — n16 is pure La2Zr2O7 and has no
+                    Sn, so it exercises the no-target-element case — and 4248 labelled Sn
+                    atoms. See examples/example21/README for the provenance of the shifts,
+                    the conversion script, and the geometry caveat.

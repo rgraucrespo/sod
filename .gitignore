@@ -1,5 +1,6 @@
 # Compiled executables
 bin/combsod
+bin/symsod
 bin/genersod
 bin/gcstatsod
 bin/gqssod
@@ -7,12 +8,17 @@ bin/invertOUTSOD
 bin/invertENSEMBLE
 bin/mcstatsod
 bin/mcsod
+bin/mcobssod
 bin/peaks2spec
 bin/cpmesod
 bin/randomsod
 bin/sqssod
 bin/statsod
+bin/cefeatures
+bin/test_ce_orbits
+bin/test_ce_delta
 bin/test_cpme_delta
+bin/test_periodic_geometry
 
 # Fortran object and module files
 src/*.o
@@ -21,11 +27,19 @@ bin/*.mod
 # Generated files (combsod/genersod outputs) - root level only
 /EQMATRIX
 /OPERATORS
+/OUTSYM
 /job_sender
 /supercell.cif
 
 # cSGO is a pure combsod byproduct, never consumed as input - ignore everywhere
 cSGO
+
+# Local record of inputs before regenerating configurations
+.sod-energy-inputs
+.sod-energy-inputs.*
+.sod-vasp-run
+.sod-vasp-run.*
+.sod-vasp-lock/
 
 # Auto-generated CPME suggestion file - ignore everywhere
 # (deliberately committed copies in examples are already tracked and unaffected)
@@ -64,6 +78,12 @@ __pycache__/
 # Sphinx build output
 docs/_build/
 
+# Python packaging artefacts: `pip wheel .` and `pip install .` leave these in
+# the source tree, and they are rebuilt from pyproject.toml every time.
+build/
+dist/
+*.egg-info/
+
 # Session notes
 /codex-session*.txt
 
@@ -73,6 +93,9 @@ docs/_build/
 # Miscellaneous
 *.swp
 .DS_Store
+# Windows 'mark of the web' sidecars, created whenever a file is copied in
+# from a browser download under WSL.
+*:Zone.Identifier
 
 # ---------------------------------------------------------------------------
 # sod_dev override: track ALL example files, including generated output, so the
@@ -98,3 +121,7 @@ docs/_build/
 # are never published with the package.
 # ---------------------------------------------------------------------------
 *HANDOFF*.md
+
+# Jupyter's autosave copies. Notebooks themselves are tracked and ship with the
+# examples they live in; these never do.
+.ipynb_checkpoints/
